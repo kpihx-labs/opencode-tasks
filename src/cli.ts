@@ -89,7 +89,23 @@ function parseArgs(args: string[]): CliArgs {
 }
 
 async function main() {
-  const args = parseArgs(process.argv.slice(2));
+  const raw = process.argv.slice(2);
+  // Native-looking subcommands: `opencode tasks list|summary|run|cancel|close|enable|disable|goal|loop|spawn`
+  const SUBCOMMANDS: Record<string, string[]> = {
+    list: ["--list"],
+    ls: ["--list"],
+    status: ["--status"],
+    summary: ["--status"],
+    run: ["--run-once"],
+    "run-once": ["--run-once"],
+    tick: ["--run-once"],
+    schedule: ["--schedule-task"],
+  };
+  const sub = raw[0];
+  if (sub && SUBCOMMANDS[sub] && !sub.startsWith("-")) {
+    raw.splice(0, 1, ...SUBCOMMANDS[sub]);
+  }
+  const args = parseArgs(raw);
 
   if (args.help) {
     printHelp();
