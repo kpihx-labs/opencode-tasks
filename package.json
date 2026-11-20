@@ -2,9 +2,9 @@
   "name": "@kpihx/opencode-tasks",
   "version": "2.0.0",
   "type": "module",
-  "description": "Sovereign task scheduler for OpenCode 2 — 7-dimensional regime (T,G,B,F,J,L,S) with native goal judge, model fallback, and task spawning",
+  "description": "Sovereign task scheduler for OpenCode 2 \u2014 7-dimensional regime (T,G,B,F,J,L,S) with native goal judge, model fallback, and task spawning",
   "exports": {
-    ".": "./src/index.ts",
+    ".": "./index.ts",
     "./cli": "./src/cli.ts"
   },
   "scripts": {

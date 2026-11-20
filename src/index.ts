@@ -48,7 +48,6 @@ export { RegimeEvaluator, parseTaskFrontmatter, parseTimeout, getNextRunTime, ge
 export { GoalJudge, createGoalJudge, GoalConfig } from "./goal.js";
 export { TaskSpawner, createSpawner, SpawnConfig } from "./spawn.js";
 export { ModelFallback, createFallbackConfig, FallbackConfig } from "./models.js";
-export { TaskDatabase, getDefaultDbPath } from "./db.js";
 export { registerTasksCommands } from "./commands/index.js";
 export type { 
   TaskFrontmatter, 

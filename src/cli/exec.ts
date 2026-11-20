@@ -78,60 +78,47 @@ async function executeWorker(config: any, db: TaskDatabase, runId: string): Prom
   args.push(config.prompt);
 
   const cwd = expandPath(config.cwd);
-  const startedAt = Date.now();
-  const budgetMs = config.timeoutMs ?? 3600000;
 
-  // Continuation prompt: keeps the SAME session alive across turns instead of
-  // re-injecting the full task prompt each time. The native /goal judge and the
-  // DSI window script decide when to keep going vs stop cleanly.
-  const continuation = [
-    "Continue autonomously toward your active goal in this same session.",
-    "1) Run `python scripts/check_window.py`. If the DSI window is CLOSED: flush all atomic checkpoints, terminate remote GPU jobs cleanly, empty CUDA cache, and STOP.",
-    "2) Evaluate the goal: if the verified leakage-free k=2 cross-fitted gate is >= 0.765, report the final state and STOP.",
-    "3) Otherwise keep researching: pick the next concrete experiment (pre-filter candidates, extract, guard, integrate) and EXECUTE it. Never merely report that work remains.",
-  ].join(" ");
-
-  let turn = 0;
-  while (true) {
-    // Hard wall-clock budget (scheduler deadline).
-    if (Date.now() - startedAt >= budgetMs) {
-      console.log(`[${config.name}] Budget ${budgetMs}ms reached — clean stop`);
-      break;
+  // NO built-in loop. The loop is an OPTION disabled by default (config.L.loop.enabled=false).
+  // Continuity is driven by the native /goal judge: when the agent goes idle, OpenCode
+  // re-prompts it toward the active goal. The worker simply launches one opencode run
+  // in the persistent session; the scheduler re-invokes on the next tick if needed.
+  const child = spawn(getOpenCodeBin(), args, { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+  let buf = "";
+  child.stdout.on("data", (d: Buffer) => {
+    buf += d.toString();
+    let idx: number;
+    while ((idx = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, idx); buf = buf.slice(idx + 1);
+      if (!line.trim()) continue;
+      try {
+        const ev = JSON.parse(line);
+        const sid = ev.sessionID ?? ev.properties?.sessionID ?? ev.properties?.info?.id;
+        if (sid?.startsWith?.("ses_") && config.session_name) {
+          db.upsertSessionMapping(config.session_name, sid, config.name);
+          db.setTaskRunSessionId(runId, sid);
+        }
+      } catch {}
     }
+  });
+  child.stderr.on("data", (d: Buffer) => console.error(`[${config.name}] ${d.toString()}`));
+  await new Promise<void>((resolve) => child.on("close", () => resolve()));
+}
 
-    // Guard: DSI window. If closed, stop cleanly instead of relaunching.
-    const windowOpen = checkWindow(cwd);
-    if (!windowOpen) {
-      console.log(`[${config.name}] DSI window closed — flush checkpoints and clean stop`);
-      break;
+function checkWindow(cwd: string): boolean {
+  // Kept for guard/CLI use; the worker no longer loops on it.
+  const script = resolve(cwd, "scripts", "check_window.py");
+  for (const py of ["python3", "python"]) {
+    try {
+      require("node:child_process").execFileSync(py, [script], { encoding: "utf8", timeout: 10000 });
+      return true;
+    } catch (err: any) {
+      if (err?.status === 1) return false;
+      if (err?.code === "ENOENT") continue;
+      return false;
     }
-
-    const prompt = turn === 0 ? config.prompt : continuation;
-    const turnArgs = [...args.slice(0, -1), prompt]; // replace trailing prompt
-    const child = spawn(getOpenCodeBin(), turnArgs, { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
-    let buf = "";
-    child.stdout.on("data", (d: Buffer) => {
-      buf += d.toString();
-      let idx: number;
-      while ((idx = buf.indexOf("\n")) !== -1) {
-        const line = buf.slice(0, idx); buf = buf.slice(idx + 1);
-        if (!line.trim()) continue;
-        try {
-          const ev = JSON.parse(line);
-          const sid = ev.sessionID ?? ev.properties?.sessionID ?? ev.properties?.info?.id;
-          if (sid?.startsWith?.("ses_") && config.session_name) {
-            db.upsertSessionMapping(config.session_name, sid, config.name);
-            db.setTaskRunSessionId(runId, sid);
-          }
-        } catch {}
-      }
-    });
-    child.stderr.on("data", (d: Buffer) => console.error(`[${config.name}] ${d.toString()}`));
-    await new Promise<void>((resolve) => child.on("close", () => resolve()));
-    turn++;
-    // Brief pause before the next turn to avoid a tight relaunch loop.
-    await new Promise((r) => setTimeout(r, 5000));
   }
+  return false;
 }
 
 function checkWindow(cwd: string): boolean {

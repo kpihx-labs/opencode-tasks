@@ -1,11 +1,4 @@
-import { Plugin } from "@opencode/plugin";
 import { TaskDatabase, getDefaultDbPath } from "../db.js";
-import { RegimeEvaluator, parseTaskFrontmatter } from "../scheduler.js";
-import { GoalJudge } from "../goal.js";
-import { TaskSpawner } from "../spawn.js";
-import { ModelFallback } from "../models.js";
-import { TaskDatabase, getDefaultDbPath } from "../db.js";
-import { parseTaskFile } from "./cli/parse.js";
 
 /**
  * OpenCode Tasks Command Surface
@@ -189,5 +182,3 @@ async function handleLoop(args: any): Promise<string> {
 async function handleSpawn(args: any): Promise<string> {
   return "Spawn management not yet implemented";
 }
-
-export { registerTasksCommands };

@@ -55,7 +55,7 @@ export class ModelFallback {
     this.models = config.models;
     this.response_wait_sec = config.response_wait_sec;
     this.test_count = config.test_count;
-    this.test_interval_sec: config.test_interval_sec;
+    this.test_interval_sec = config.test_interval_sec;
   }
 
   /**

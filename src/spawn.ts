@@ -150,4 +150,3 @@ export function createSpawner(db: TaskDatabase, parentTaskId: string, frontmatte
   return new TaskSpawner(db, spawnConfig.parent_task_id || "unknown");
 }
 
-export { TaskSpawner } from "./types.js";
