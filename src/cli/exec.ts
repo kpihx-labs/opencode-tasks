@@ -66,13 +66,20 @@ async function executeWorker(config: any, db: TaskDatabase, runId: string): Prom
   // Resolve session via session_name map or create new
   const args = ["run", "--format", "json", "--model", selected];
   if (config.agent) args.push("--agent", config.agent);
+  let goalSessionId: string | null = null;
   if (config.session_name) {
     const mapping = db.getSessionMapping(config.session_name);
-    if (mapping) args.push("--session", mapping.session_id);
+    if (mapping) { args.push("--session", mapping.session_id); goalSessionId = mapping.session_id; }
     else args.push("--title", config.session_name);
   } else {
     args.push("--title", `${config.name} - ${new Date().toISOString()}`);
   }
+
+  // Native /goal injection happens AFTER the child has started: OpenCode's goal
+  // plugin pauses goals found active at process start ("left by an earlier process").
+  // Injecting before spawn would therefore be immediately overwritten.
+  const goalObjective: string | undefined = config.J?.enabled ? config.J?.objective : undefined;
+  let goalInjected = false;
   if (config.permission) process.env.OPENCODE_PERMISSION = JSON.stringify(config.permission);
   // timeout is enforced by the scheduler's SIGKILL reaper, not by `opencode run` (no such flag)
   args.push(config.prompt);
@@ -97,28 +104,18 @@ async function executeWorker(config: any, db: TaskDatabase, runId: string): Prom
         if (sid?.startsWith?.("ses_") && config.session_name) {
           db.upsertSessionMapping(config.session_name, sid, config.name);
           db.setTaskRunSessionId(runId, sid);
+          // Inject the native /goal AFTER the child has started (the goal plugin
+          // pauses goals found active at process startup). Once per worker.
+          if (!goalInjected && goalObjective) {
+            goalInjected = true;
+            setNativeGoal(sid, goalObjective, config.name);
+          }
         }
       } catch {}
     }
   });
   child.stderr.on("data", (d: Buffer) => console.error(`[${config.name}] ${d.toString()}`));
   await new Promise<void>((resolve) => child.on("close", () => resolve()));
-}
-
-function checkWindow(cwd: string): boolean {
-  // Kept for guard/CLI use; the worker no longer loops on it.
-  const script = resolve(cwd, "scripts", "check_window.py");
-  for (const py of ["python3", "python"]) {
-    try {
-      require("node:child_process").execFileSync(py, [script], { encoding: "utf8", timeout: 10000 });
-      return true;
-    } catch (err: any) {
-      if (err?.status === 1) return false;
-      if (err?.code === "ENOENT") continue;
-      return false;
-    }
-  }
-  return false;
 }
 
 function checkWindow(cwd: string): boolean {
@@ -145,6 +142,27 @@ import { resolve } from "node:path";
 
 function getOpenCodeBin(): string {
   return process.env.OPENCODE_BIN ?? resolve(homedir(), ".opencode", "bin", "opencode");
+}
+
+/**
+ * Inject the NATIVE OpenCode /goal into a session through the same public API
+ * the TUI itself uses: POST /api/session/:id/command {name:"goal", text}.
+ * The objective comes from the task MD frontmatter (goal.objective) — no SQL,
+ * no manual storage writes, no bricolage.
+ */
+function setNativeGoal(sessionId: string, objective: string, taskName: string): void {
+  try {
+    const payload = JSON.stringify({ name: "goal", text: objective });
+    require("node:child_process").execFileSync(
+      getOpenCodeBin(),
+      ["api", "POST", `/api/session/${sessionId}/command`, "--data", payload],
+      { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    console.log(`[${taskName}] native /goal injected into ${sessionId}`);
+  } catch (err: any) {
+    const detail = err?.stderr?.toString?.()?.slice(0, 200) ?? String(err).slice(0, 200);
+    console.error(`[${taskName}] FAILED to inject native /goal: ${detail}`);
+  }
 }
 
 function expandPath(p: string): string {
