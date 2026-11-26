@@ -1,17 +1,15 @@
-// OpenCode 2 registration + flags for @kpihx/opencode-tasks.
-// Source of truth in the kernel: ~/.agents/skills/k-opencode/assets/opencode.jsonc
-// Copy this block into the "plugins" array of opencode.jsonc to enable the fork.
+// OpenCode 2 registration + flags for opencode-tasks.
+// Add this entry to the "plugins" array of ~/.config/opencode/opencode.jsonc.
 
 {
   "plugins": [
     {
-      "package": "file://{env:HOME}/.agents/skills/k-opencode/scripts/plugins/opencode-tasks",
+      "package": "file:///path/to/opencode-tasks",
       "options": {
-        "tasksDir": "~/.config/opencode/tasks",
+        "tasksDir": "{env:HOME}/.config/opencode/tasks",
         "configFlags": {
-          "loopDefault": false,
           "goalDefault": true,
-          "supervisor": false
+          "defaultAgent": "Agent"
         }
       }
     }

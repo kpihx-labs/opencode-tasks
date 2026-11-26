@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const DEFAULT_TASK_AGENT = "Agent";
+
 export const ModelFallbackConfig = z.object({
   response_wait_sec: z.number().int().positive().default(45),
   test_count: z.number().int().positive().default(5),
@@ -36,12 +38,6 @@ export const GoalConfig = z.object({
   target_score: z.number().min(0).max(1).optional(),
 });
 
-export const LoopConfig = z.object({
-  enabled: z.boolean().default(false),
-  interval_sec: z.number().int().positive().default(1200),
-  prompt: z.string().optional(),
-});
-
 export const SpawnRole = z.enum(["orchestrator", "worker", "idle"]);
 export const TaskState = z.enum(["idle", "running", "paused", "completed", "failed"]);
 
@@ -51,13 +47,12 @@ export const SpawnConfig = z.object({
   activation: z.enum(["manual", "auto", "scheduled"]).default("manual"),
 });
 
-export const SevenDimConfig = z.object({
+export const SixDimConfig = z.object({
   T: z.object({ cron: z.string() }),
   G: GuardConfig,
   B: BudgetConfig,
   F: FallbackConfig,
   J: GoalConfig,
-  L: LoopConfig,
   S: SpawnConfig,
 });
 
@@ -65,14 +60,13 @@ export const TaskFrontmatter = z.object({
   description: z.string(),
   cwd: z.string(),
   session_name: z.string().optional(),
-  agent: z.string().optional(),
+  agent: z.string().default(DEFAULT_TASK_AGENT),
   when: z.string(),
   guard: GuardConfig.optional(),
   budget: BudgetConfig.optional(),
   models: z.array(z.string()).min(1).optional(),
   fallback: FallbackConfig.partial().optional(),
   goal: GoalConfig.partial().optional(),
-  loop: LoopConfig.partial().optional(),
   spawn: SpawnConfig.partial().optional(),
   enabled: z.boolean().default(true),
   timeout: z.string().optional(),
@@ -84,9 +78,8 @@ export type GuardConfig = z.infer<typeof GuardConfig>;
 export type BudgetConfig = z.infer<typeof BudgetConfig>;
 export type FallbackConfig = z.infer<typeof FallbackConfig>;
 export type GoalConfig = z.infer<typeof GoalConfig>;
-export type LoopConfig = z.infer<typeof LoopConfig>;
 export type SpawnConfig = z.infer<typeof SpawnConfig>;
-export type SevenDimConfig = z.infer<typeof SevenDimConfig>;
+export type SixDimConfig = z.infer<typeof SixDimConfig>;
 export type TaskFrontmatter = z.infer<typeof TaskFrontmatter>;
 export type SpawnRole = z.infer<typeof SpawnRole>;
 export type TaskState = z.infer<typeof TaskState>;

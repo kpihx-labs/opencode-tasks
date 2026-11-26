@@ -1,32 +1,91 @@
 /**
- * OpenCode plugin entry point — Sovereign Tasks.
- * OpenCode resolves local plugins from the package root (see kernel/index.ts).
- * 7-dimensional regime: T(trigger), G(guard), B(budget), F(fallback), J(goal), L(loop), S(spawn).
+ * OpenCode 2 plugin entry point — Scheduled Tasks (opencode-tasks).
+ *
+ * 6-dimensional regime: T(trigger), G(guard), B(budget), F(fallback), J(goal), S(spawn).
+ * /loop is purged: continuity uses OpenCode's native dynamic /goal judge.
  */
-import { Plugin } from "@opencode/plugin"
-import { registerTasksCommands } from "./src/commands/index.ts"
-import { TaskDatabase, getDefaultDbPath } from "./src/db.ts"
+import { appendFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Plugin } from "@opencode/plugin";
+import { registerTasksCommands } from "./src/commands/index.ts";
+import { readAllTasks } from "./src/cli/read.ts";
+import { TaskDatabase, getDefaultDbPath } from "./src/db.ts";
+
+function globToRegExp(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`);
+}
+
+function matchRule(action: string, resources: string[], rule: any): boolean {
+  if (!rule || typeof rule !== "object") return false;
+  if (rule.action !== "*" && rule.action !== action) return false;
+  const pat = String(rule.resource ?? "*");
+  if (pat === "*") return true;
+  const re = globToRegExp(pat);
+  return resources.some((r) => re.test(r));
+}
 
 export default Plugin.define({
-  id: "kpihx.opencode-tasks",
+  id: "opencode-tasks",
   async setup(ctx: any) {
-    const db = new TaskDatabase()
-    await registerTasksCommands(ctx)
-    trace("boot", "sovereign-tasks ready", { db: getDefaultDbPath() })
-    return () => { /* db stays open for scheduler lifetime */ }
+    const bootDb = new TaskDatabase();
+    bootDb.close();
+
+    await registerTasksCommands(ctx);
+
+    // Enforce per-task `permission` frontmatter rules natively in OpenCode 2
+    if (ctx?.permission?.hook) {
+      await ctx.permission.hook("evaluate", (event: any) => {
+        if (!event?.sessionID || event.effect === "deny") return;
+        const db = new TaskDatabase();
+        let taskName: string | null = null;
+        try {
+          taskName = db.getSessionTaskName(event.sessionID);
+        } finally {
+          db.close();
+        }
+        if (!taskName) return;
+
+        const { tasks } = readAllTasks(ctx?.options);
+        const task = tasks.find((t: any) => t.name === taskName);
+        const rules = Array.isArray(task?.permission) ? task.permission : [];
+        if (!rules.length) return;
+
+        const resources = Array.isArray(event.resources) ? event.resources.map(String) : [];
+        let matchedEffect: "allow" | "deny" | null = null;
+        let matchedResource = "";
+        for (const rule of rules) {
+          if (matchRule(String(event.action ?? ""), resources, rule)) {
+            if (rule.effect === "deny" || rule.effect === "allow") {
+              matchedEffect = rule.effect;
+              matchedResource = String(rule.resource ?? "*");
+            }
+          }
+        }
+        if (matchedEffect === "deny") {
+          event.effect = "deny";
+          event.message = `Denied by task "${taskName}" permission rule (${matchedResource})`;
+        } else if (matchedEffect === "allow" && event.effect === "ask") {
+          event.effect = "allow";
+        }
+      });
+    }
+
+    trace("boot", "opencode-tasks ready", { db: getDefaultDbPath() });
+    return () => {};
   },
-})
+});
 
 function trace(scope: string, message: string, extra?: unknown): void {
-  if (process.env.KPIHX_KERNEL_DEBUG !== "1") return
+  if (process.env.OPENCODE_TASKS_DEBUG !== "1") return;
   try {
-    const suffix = extra === undefined ? "" : ` ${JSON.stringify(extra)}`
-    require("node:fs").appendFileSync("/tmp/kpihx-kernel.log", `${new Date().toISOString()} [${scope}] ${message}${suffix}\n`)
+    const suffix = extra === undefined ? "" : ` ${JSON.stringify(extra)}`;
+    const logPath = process.env.OPENCODE_TASKS_LOG ?? join(tmpdir(), "opencode-tasks.log");
+    appendFileSync(logPath, `${new Date().toISOString()} [${scope}] ${message}${suffix}\n`);
   } catch {}
 }
 
-export { TaskDatabase, getDefaultDbPath } from "./src/db.ts"
-export { RegimeEvaluator, parseTaskFrontmatter, parseTimeout, getNextRunTime, getPreviousRunTime, isDue, DEFAULT_TASK_TIMEOUT_MS } from "./src/scheduler.ts"
-export { GoalJudge, createGoalJudge } from "./src/goal.ts"
-export { TaskSpawner, createSpawner } from "./src/spawn.ts"
-export { ModelFallback, createFallbackConfig } from "./src/models.ts"
+export { TaskDatabase, getDefaultDbPath } from "./src/db.ts";
+export { RegimeEvaluator, parseTaskFrontmatter, parseTimeout, getNextRunTime, getPreviousRunTime, isDue, DEFAULT_TASK_TIMEOUT_MS } from "./src/scheduler.ts";
+export { readAllTasks, readOpencodeTasksOptions } from "./src/cli/read.ts";

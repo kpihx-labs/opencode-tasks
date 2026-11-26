@@ -1,14 +1,14 @@
 {
-  "name": "@kpihx/opencode-tasks",
+  "name": "opencode-tasks",
   "version": "2.0.0",
   "type": "module",
-  "description": "Sovereign task scheduler for OpenCode 2 \u2014 7-dimensional regime (T,G,B,F,J,L,S) with native goal judge, model fallback, and task spawning",
+  "description": "Scheduled task runner for OpenCode 2 — 6-dimensional regime (T,G,B,F,J,S) with native /goal continuity, model fallback, and task spawning",
   "exports": {
     ".": "./index.ts",
     "./cli": "./src/cli.ts"
   },
   "scripts": {
-    "build": "bun build src/cli.ts --outdir dist --target node",
+    "build": "bun build src/cli.ts --outdir dist --target bun",
     "dev": "bun run src/cli.ts",
     "test": "bun test"
   },

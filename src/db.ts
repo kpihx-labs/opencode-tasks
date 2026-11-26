@@ -1,28 +1,13 @@
 import { resolve } from "node:path";
-import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
 import { Database } from "bun:sqlite";
-import type { TaskFrontmatter, SevenDimConfig, TaskState, SpawnRole } from "./types.js";
+import { getDefaultDbPath } from "./cli/read.js";
 
-export interface TaskRecord {
-  id: string;
-  name: string;
-  description: string;
-  cwd: string;
-  session_name: string | null;
-  agent: string | null;
-  when: string;
-  guard_json: string | null;
-  budget_json: string | null;
-  models_json: string | null;
-  fallback_json: string | null;
-  goal_json: string | null;
-  loop_json: string | null;
-  spawn_json: string | null;
-  enabled: number;
-  timeout_ms: number;
-  permission_json: string | null;
-  created_at: string;
+export interface TaskStateRecord {
+  task_name: string;
+  state: "active" | "paused";
+  frontmatter_enabled: number;
+  reason: string | null;
   updated_at: string;
 }
 
@@ -37,19 +22,6 @@ export interface TaskRunRecord {
   pid: number | null;
 }
 
-export interface SessionLoopRecord {
-  id: string;
-  session_id: string;
-  prompt: string;
-  schedule: string;
-  interval_label: string | null;
-  cwd: string;
-  enabled: number;
-  created_at: string;
-  last_run_at: string | null;
-  expires_at: string | null;
-}
-
 export interface SessionMapRecord {
   session_name: string;
   session_id: string;
@@ -57,22 +29,11 @@ export interface SessionMapRecord {
   updated_at: string;
 }
 
-export interface SpawnRecord {
-  id: string;
-  parent_task_id: string;
-  child_task_name: string;
-  role: string;
-  activation: string;
-  state: string;
-  created_at: string;
-  activated_at: string | null;
-}
-
 export class TaskDatabase {
   private db: Database;
 
   constructor(dbPath?: string) {
-    const path = dbPath ?? resolve(homedir(), ".config", "opencode", "sovereign-tasks.db");
+    const path = dbPath ?? getDefaultDbPath();
     mkdirSync(resolve(path, ".."), { recursive: true });
     this.db = new Database(path);
     this.init();
@@ -80,25 +41,11 @@ export class TaskDatabase {
 
   private init(): void {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS tasks (
-        id TEXT PRIMARY KEY,
-        name TEXT UNIQUE NOT NULL,
-        description TEXT NOT NULL,
-        cwd TEXT NOT NULL,
-        session_name TEXT,
-        agent TEXT,
-        "when" TEXT NOT NULL,
-        guard_json TEXT,
-        budget_json TEXT,
-        models_json TEXT,
-        fallback_json TEXT,
-        goal_json TEXT,
-        loop_json TEXT,
-        spawn_json TEXT,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        timeout_ms INTEGER NOT NULL DEFAULT 3600000,
-        permission_json TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      CREATE TABLE IF NOT EXISTS task_states (
+        task_name TEXT PRIMARY KEY,
+        state TEXT NOT NULL DEFAULT 'active',
+        frontmatter_enabled INTEGER NOT NULL DEFAULT 1,
+        reason TEXT,
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
@@ -113,48 +60,10 @@ export class TaskDatabase {
         pid INTEGER
       );
 
-      CREATE TABLE IF NOT EXISTS session_loops (
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        prompt TEXT NOT NULL,
-        schedule TEXT NOT NULL,
-        interval_label TEXT,
-        cwd TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        last_run_at TEXT,
-        expires_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_session_loops_session ON session_loops(session_id);
-      CREATE INDEX IF NOT EXISTS idx_session_loops_enabled ON session_loops(enabled);
-
       CREATE TABLE IF NOT EXISTS session_map (
         session_name TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
         task_name TEXT,
-        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
-
-      CREATE TABLE IF NOT EXISTS task_spawns (
-        id TEXT PRIMARY KEY,
-        parent_task_id TEXT NOT NULL,
-        child_task_name TEXT NOT NULL,
-        role TEXT NOT NULL,
-        activation TEXT NOT NULL,
-        state TEXT NOT NULL DEFAULT 'idle',
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        activated_at TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS goal_states (
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL UNIQUE,
-        objective TEXT,
-        state TEXT NOT NULL DEFAULT 'inactive',
-        checkin_minutes INTEGER DEFAULT 30,
-        last_checkin TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
@@ -173,63 +82,126 @@ export class TaskDatabase {
     `);
   }
 
-  // ===== Tasks =====
-  createTask(task: Omit<TaskRecord, "id" | "created_at" | "updated_at"> & { id: string }): void {
-    const now = new Date().toISOString();
-    this.db.prepare(`
-      INSERT INTO tasks (id, name, description, cwd, session_name, agent, when, guard_json, budget_json, models_json, fallback_json, goal_json, loop_json, spawn_json, enabled, timeout_ms, permission_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      task.id, task.name, task.description, task.cwd, task.session_name, task.agent,
-      task.when, task.guard_json, task.budget_json, task.models_json, task.fallback_json,
-      task.goal_json, task.loop_json, task.spawn_json, task.enabled, task.timeout_ms,
-      task.permission_json, new Date().toISOString(), new Date().toISOString()
-    );
+  // ===== Runtime Task State (keeps git-tracked .md clean on pause/resume) =====
+  syncTaskState(taskName: string, frontmatterEnabled: boolean): TaskStateRecord {
+    const fmVal = frontmatterEnabled ? 1 : 0;
+    const existing = this.getTaskState(taskName);
+    if (!existing) {
+      const initialState = frontmatterEnabled ? "active" : "paused";
+      const reason = frontmatterEnabled ? null : "Disabled in task frontmatter";
+      this.db
+        .prepare(
+          `INSERT INTO task_states (task_name, state, frontmatter_enabled, reason, updated_at)
+           VALUES (?, ?, ?, ?, datetime('now'))`
+        )
+        .run(taskName, initialState, fmVal, reason);
+      return this.getTaskState(taskName)!;
+    }
+
+    // If the operator explicitly changed `enabled:` in the .md file, honor that update
+    if (existing.frontmatter_enabled !== fmVal) {
+      const nextState = frontmatterEnabled ? "active" : "paused";
+      const reason = frontmatterEnabled ? "Enabled in task frontmatter" : "Disabled in task frontmatter";
+      this.db
+        .prepare(
+          `UPDATE task_states SET state = ?, frontmatter_enabled = ?, reason = ?, updated_at = datetime('now')
+           WHERE task_name = ?`
+        )
+        .run(nextState, fmVal, reason, taskName);
+      return this.getTaskState(taskName)!;
+    }
+
+    return existing;
   }
 
-  getTask(name: string): TaskRecord | null {
-    return this.db.prepare("SELECT * FROM tasks WHERE name = ?").get(name) as TaskRecord | null;
+  getTaskState(taskName: string): TaskStateRecord | null {
+    return this.db.prepare("SELECT * FROM task_states WHERE task_name = ?").get(taskName) as TaskStateRecord | null;
   }
 
-  getTaskById(id: string): TaskRecord | null {
-    return this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRecord | null;
+  setTaskState(taskName: string, state: "active" | "paused", reason?: string | null): void {
+    const existing = this.getTaskState(taskName);
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO task_states (task_name, state, frontmatter_enabled, reason, updated_at)
+           VALUES (?, ?, 1, ?, datetime('now'))`
+        )
+        .run(taskName, state, reason ?? null);
+      return;
+    }
+    this.db
+      .prepare(
+        `UPDATE task_states SET state = ?, reason = ?, updated_at = datetime('now')
+         WHERE task_name = ?`
+      )
+      .run(state, reason ?? null, taskName);
   }
 
-  listTasks(): TaskRecord[] {
-    return this.db.prepare("SELECT * FROM tasks ORDER BY created_at DESC").all() as TaskRecord[];
+  deleteTaskState(taskName: string): void {
+    this.db.prepare("DELETE FROM task_states WHERE task_name = ?").run(taskName);
   }
 
-  updateTaskEnabled(name: string, enabled: boolean): void {
-    this.db.prepare("UPDATE tasks SET enabled = ?, updated_at = ? WHERE name = ?").run(enabled ? 1 : 0, new Date().toISOString(), name);
-  }
-
-  deleteTask(name: string): void {
-    this.db.prepare("DELETE FROM tasks WHERE name = ?").run(name);
-  }
-
+  // ===== Task Runs =====
   hasRunningTask(name: string): boolean {
     const row = this.db.prepare("SELECT 1 FROM task_runs WHERE task_name = ? AND status = 'running'").get(name);
     return !!row;
   }
 
   getLastSuccessfulTaskRun(taskName: string): TaskRunRecord | null {
-    return this.db.prepare(`
-      SELECT * FROM task_runs
-      WHERE task_name = ? AND status = 'completed'
-      ORDER BY completed_at DESC LIMIT 1
-    `).get(taskName) as TaskRunRecord | null;
+    return this.db
+      .prepare(
+        `SELECT * FROM task_runs
+         WHERE task_name = ? AND status = 'completed'
+         ORDER BY completed_at DESC LIMIT 1`
+      )
+      .get(taskName) as TaskRunRecord | null;
   }
 
-  // ===== Task Runs =====
+  getLastTaskRun(taskName: string): TaskRunRecord | null {
+    return this.db
+      .prepare(
+        `SELECT * FROM task_runs
+         WHERE task_name = ?
+         ORDER BY started_at DESC LIMIT 1`
+      )
+      .get(taskName) as TaskRunRecord | null;
+  }
+
+  getRecentTaskRuns(limit = 20, taskName?: string, status?: string): TaskRunRecord[] {
+    const clauses: string[] = [];
+    const params: any[] = [];
+    if (taskName) {
+      clauses.push("task_name = ?");
+      params.push(taskName);
+    }
+    if (status && status !== "all") {
+      clauses.push("status = ?");
+      params.push(status);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    params.push(limit);
+    return this.db
+      .prepare(`SELECT * FROM task_runs ${where} ORDER BY started_at DESC LIMIT ?`)
+      .all(...params) as TaskRunRecord[];
+  }
+
   createTaskRun(taskName: string): { id: string; started_at: string } {
     const id = crypto.randomUUID();
     const started_at = new Date().toISOString();
-    this.db.prepare("INSERT INTO task_runs (id, task_name, started_at, status) VALUES (?, ?, ?, 'running')").run(id, taskName, started_at);
+    this.db
+      .prepare("INSERT INTO task_runs (id, task_name, started_at, status) VALUES (?, ?, ?, 'running')")
+      .run(id, taskName, started_at);
     return { id, started_at };
   }
 
   getRunningTaskRuns(): TaskRunRecord[] {
     return this.db.prepare("SELECT * FROM task_runs WHERE status = 'running'").all() as TaskRunRecord[];
+  }
+
+  getRunningRunsForTask(taskName: string): TaskRunRecord[] {
+    return this.db
+      .prepare("SELECT * FROM task_runs WHERE task_name = ? AND status = 'running'")
+      .all(taskName) as TaskRunRecord[];
   }
 
   setTaskRunPid(runId: string, pid: number): void {
@@ -241,28 +213,15 @@ export class TaskDatabase {
   }
 
   completeTaskRun(runId: string, status: "completed" | "failed", error?: string): void {
-    this.db.prepare(`
-      UPDATE task_runs SET completed_at = ?, status = ?, error = ?
-      WHERE id = ?
-    `).run(new Date().toISOString(), status, error ?? null, runId);
-  }
-
-  getLastSuccessfulTaskRun(taskName: string): TaskRunRecord | null {
-    return this.db.prepare(`
-      SELECT * FROM task_runs
-      WHERE task_name = ? AND status = 'completed'
-      ORDER BY completed_at DESC LIMIT 1
-    `).get(taskName) as TaskRunRecord | null;
+    this.db
+      .prepare(
+        `UPDATE task_runs SET completed_at = ?, status = ?, error = ?
+         WHERE id = ?`
+      )
+      .run(new Date().toISOString(), status, error ?? null, runId);
   }
 
   // ===== One-off Tasks =====
-  createOneoffTask(task: { id: string; description: string; prompt: string; cwd: string; sessionName?: string; model?: string; agent?: string; permission?: any }): void {
-    this.db.prepare(`
-      INSERT INTO oneoff_tasks (id, description, prompt, cwd, session_name, model, agent, permission, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-    `).run(task.id, task.description, task.prompt, task.cwd, task.sessionName ?? null, task.model ?? null, task.agent ?? null, JSON.stringify(task.permission ?? null), new Date().toISOString());
-  }
-
   getOneoffTask(id: string): any {
     return this.db.prepare("SELECT * FROM oneoff_tasks WHERE id = ?").get(id);
   }
@@ -278,140 +237,76 @@ export class TaskDatabase {
 
   updateOneoffTaskStatus(id: string, status: string, extra?: { pid?: number; error?: string }): void {
     const updates = ["status = ?"];
-    const params = [status];
-    if (extra?.pid) { updates.push("pid = ?"); params.push(extra.pid); }
-    if (extra?.error) { updates.push("error = ?"); params.push(extra.error); }
+    const params: any[] = [status];
+    if (extra?.pid) {
+      updates.push("pid = ?");
+      params.push(extra.pid);
+    }
+    if (extra?.error) {
+      updates.push("error = ?");
+      params.push(extra.error);
+    }
     params.push(id);
     this.db.prepare(`UPDATE oneoff_tasks SET ${updates.join(", ")} WHERE id = ?`).run(...params);
   }
 
   // ===== Session Map =====
-  getSessionMapping(sessionName: string): { session_name: string; session_id: string; task_name: string | null } | null {
-    return this.db.prepare("SELECT * FROM session_map WHERE session_name = ?").get(sessionName) as any;
+  getSessionMapping(sessionName: string): SessionMapRecord | null {
+    return this.db.prepare("SELECT * FROM session_map WHERE session_name = ?").get(sessionName) as SessionMapRecord | null;
+  }
+
+  getSessionTaskName(sessionId: string): string | null {
+    const row = this.db
+      .prepare("SELECT task_name FROM session_map WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1")
+      .get(sessionId) as { task_name: string | null } | null;
+    return row?.task_name ?? null;
+  }
+
+  getTaskSessionId(taskName: string): string | null {
+    const row = this.db
+      .prepare("SELECT session_id FROM session_map WHERE task_name = ? ORDER BY updated_at DESC LIMIT 1")
+      .get(taskName) as { session_id: string } | null;
+    return row?.session_id ?? null;
   }
 
   upsertSessionMapping(sessionName: string, sessionId: string, taskName?: string): void {
-    this.db.prepare(`
-      INSERT INTO session_map (session_name, session_id, task_name, updated_at)
-      VALUES (?, ?, ?, datetime('now'))
-      ON CONFLICT(session_name) DO UPDATE SET
-        session_id = excluded.session_id,
-        task_name = COALESCE(excluded.task_name, session_map.task_name),
-        updated_at = datetime('now')
-    `).run(sessionName, sessionId, taskName ?? null);
-  }
-
-  // ===== Session Loops =====
-  createSessionLoop(loop: { sessionId: string; prompt: string; schedule: string; intervalLabel?: string; cwd: string; expiresAt?: string }): { id: string } {
-    const id = crypto.randomUUID();
-    this.db.prepare(`
-      INSERT INTO session_loops (id, session_id, prompt, schedule, interval_label, cwd, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, loop.sessionId, loop.prompt, loop.schedule, loop.intervalLabel ?? null, loop.cwd, loop.expiresAt ?? null);
-    return { id };
-  }
-
-  getSessionLoop(id: string): any {
-    return this.db.prepare("SELECT * FROM session_loops WHERE id = ?").get(id);
-  }
-
-  listLoopsForSession(sessionId: string): any[] {
-    return this.db.prepare("SELECT * FROM session_loops WHERE session_id = ? ORDER BY created_at ASC").all(sessionId);
-  }
-
-  listEnabledLoopsForSession(sessionId: string): any[] {
-    return this.db.prepare("SELECT * FROM session_loops WHERE session_id = ? AND enabled = 1 ORDER BY created_at ASC").all(sessionId);
-  }
-
-  setLoopLastRun(id: string, lastRunAt: string): void {
-    this.db.prepare("UPDATE session_loops SET last_run_at = ? WHERE id = ?").run(lastRunAt, id);
-  }
-
-  disableSessionLoop(id: string): boolean {
-    const result = this.db.prepare("UPDATE session_loops SET enabled = 0 WHERE id = ? AND enabled = 1").run(id);
-    return result.changes > 0;
-  }
-
-  disableLoopsForSession(sessionId: string): number {
-    const result = this.db.prepare("UPDATE session_loops SET enabled = 0 WHERE session_id = ? AND enabled = 1").run(sessionId);
-    return result.changes;
-  }
-
-  deleteLoopsForSession(sessionId: string): number {
-    return this.db.prepare("DELETE FROM session_loops WHERE session_id = ?").run(sessionId).changes;
-  }
-
-  deleteSessionLoop(id: string): boolean {
-    const result = this.db.prepare("DELETE FROM session_loops WHERE id = ?").run(id);
-    return result.changes > 0;
-  }
-
-  // ===== Task Spawns =====
-  createSpawn(spawn: { parent_task_id: string; child_task_name: string; role: string; activation: string }): { id: string } {
-    const id = crypto.randomUUID();
-    this.db.prepare(`
-      INSERT INTO task_spawns (id, parent_task_id, child_task_name, role, activation, state, created_at)
-      VALUES (?, ?, ?, ?, ?, 'idle', datetime('now'))
-    `).run(id, spawn.parent_task_id, spawn.child_task_name, spawn.role, spawn.activation);
-    return { id };
-  }
-
-  getSpawnsForParent(parentTaskId: string): any[] {
-    return this.db.prepare("SELECT * FROM task_spawns WHERE parent_task_id = ?").all(parentTaskId);
-  }
-
-  activateSpawn(spawnId: string): void {
-    this.db.prepare("UPDATE task_spawns SET state = 'running', activated_at = datetime('now') WHERE id = ?").run(spawnId);
-  }
-
-  completeSpawn(spawnId: string, state: "completed" | "failed"): void {
-    this.db.prepare("UPDATE task_spawns SET state = ? WHERE id = ?").run(state, spawnId);
-  }
-
-  // ===== Goal States =====
-  upsertGoalState(sessionId: string, objective: string | null, checkinMinutes: number): void {
-    this.db.prepare(`
-      INSERT INTO goal_states (id, session_id, objective, state, checkin_minutes, created_at, updated_at)
-      VALUES (?, ?, ?, 'active', ?, datetime('now'), datetime('now'))
-      ON CONFLICT(session_id) DO UPDATE SET
-        objective = excluded.objective,
-        state = 'active',
-        checkin_minutes = excluded.checkin_minutes,
-        updated_at = datetime('now')
-    `).run(crypto.randomUUID(), sessionId, objective, checkinMinutes);
-  }
-
-  getGoalState(sessionId: string): any {
-    return this.db.prepare("SELECT * FROM goal_states WHERE session_id = ?").get(sessionId);
-  }
-
-  updateGoalState(sessionId: string, updates: { state?: string; last_checkin?: string; objective?: string }): void {
-    const sets: string[] = [];
-    const params: any[] = [];
-    if (updates.state) { sets.push("state = ?"); params.push(updates.state); }
-    if (updates.last_checkin) { sets.push("last_checkin = ?"); params.push(updates.last_checkin); }
-    if (updates.objective) { sets.push("objective = ?"); params.push(updates.objective); }
-    sets.push("updated_at = datetime('now')");
-    params.push(sessionId);
-    this.db.prepare(`UPDATE goal_states SET ${sets.join(", ")} WHERE session_id = ?`).run(...params);
+    this.db
+      .prepare(
+        `INSERT INTO session_map (session_name, session_id, task_name, updated_at)
+         VALUES (?, ?, ?, datetime('now'))
+         ON CONFLICT(session_name) DO UPDATE SET
+           session_id = excluded.session_id,
+           task_name = COALESCE(excluded.task_name, session_map.task_name),
+           updated_at = datetime('now')`
+      )
+      .run(sessionName, sessionId, taskName ?? null);
   }
 
   // ===== Cleanup =====
   cleanupStaleRuns(): number {
-    // A run is stale ONLY if its PID is genuinely dead. A live agent (even one
-    // that has been running for days over a weekend) must NEVER be killed by a
-    // scheduler tick — otherwise every 60s tick spawns a duplicate agent.
-    const running = this.db.prepare("SELECT id, pid FROM task_runs WHERE status = 'running' AND pid IS NOT NULL").all() as any[];
+    const running = this.db
+      .prepare("SELECT id, pid, started_at FROM task_runs WHERE status = 'running'")
+      .all() as Array<{ id: string; pid: number | null; started_at: string }>;
     let cleaned = 0;
+    const nowMs = Date.now();
     for (const run of running) {
-      if (!run.pid) continue;
+      if (!run.pid) {
+        const ageMs = nowMs - new Date(run.started_at).getTime();
+        if (Number.isNaN(ageMs) || ageMs > 15_000) {
+          this.completeTaskRun(run.id, "failed", "Stale run cleaned up (no PID recorded)");
+          cleaned++;
+        }
+        continue;
+      }
       let alive = false;
-      try { process.kill(run.pid, 0); alive = true; } catch { alive = false; }
+      try {
+        process.kill(run.pid, 0);
+        alive = true;
+      } catch {
+        alive = false;
+      }
       if (!alive) {
-        this.db.prepare(`
-          UPDATE task_runs SET status = 'failed', error = 'Stale run cleaned up (PID dead)', completed_at = datetime('now')
-          WHERE id = ?
-        `).run(run.id);
+        this.completeTaskRun(run.id, "failed", "Stale run cleaned up (PID dead)");
         cleaned++;
       }
     }
@@ -423,8 +318,4 @@ export class TaskDatabase {
   }
 }
 
-export function getDefaultDbPath(): string {
-  const { homedir } = require("node:os");
-  const { resolve } = require("node:path");
-  return resolve(homedir(), ".config", "opencode", "sovereign-tasks.db");
-}
+export { getDefaultDbPath } from "./cli/read.js";

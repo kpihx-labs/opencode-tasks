@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import matter from "gray-matter";
+import { DEFAULT_TASK_AGENT } from "../types.js";
 
 export function parseTimeout(input: string): number {
   const match = input.match(/^(\d+)([smhd])$/);
@@ -11,7 +12,7 @@ export function parseTimeout(input: string): number {
   return value * (multipliers[unit] ?? 1);
 }
 
-export function parseTaskFile(filePath: string): any {
+export function parseTaskFile(filePath: string, defaultAgent = DEFAULT_TASK_AGENT): any {
   const content = readFileSync(filePath, "utf-8");
   const fileName = basename(filePath);
   const { data: fm, content: body } = matter(content);
@@ -20,6 +21,8 @@ export function parseTaskFile(filePath: string): any {
     throw new Error(`Invalid task file "${fileName}":\n  - ${errors.join("\n  - ")}`);
   }
   const name = fileName.replace(/\.md$/, "");
+  const fallbackModels =
+    fm.fallback?.models ?? fm.models ?? (fm.model ? (Array.isArray(fm.model) ? fm.model : [fm.model]) : []);
   return {
     name,
     description: fm.description ?? name,
@@ -27,25 +30,27 @@ export function parseTaskFile(filePath: string): any {
     cwd: fm.cwd,
     session_name: fm.session_name,
     model: fm.model,
-    agent: fm.agent,
+    agent: fm.agent ?? defaultAgent,
     timeoutMs: fm.timeout ? parseTimeout(fm.timeout) : 60 * 60 * 1000,
     timeoutText: fm.timeout ?? "60m",
     permission: fm.permission,
     enabled: fm.enabled ?? true,
     prompt: body.trim(),
     filePath,
-    // 7-dimension regime
+    // 6-dimension regime (T, G, B, F, J, S) — /loop purged
     T: { cron: fm.when ?? fm.schedule },
     G: fm.guard ?? {},
     B: fm.budget ?? { type: "until_guard_closes" },
-    F: fm.fallback ?? { models: fm.models ?? (fm.model ? [fm.model] : []) },
+    F: {
+      ...(fm.fallback ?? {}),
+      models: fallbackModels,
+    },
     J: fm.goal ?? { enabled: false },
-    L: fm.loop ?? { enabled: false },
     S: fm.spawn ?? { role: "worker", children: [], activation: "manual" },
   };
 }
 
-function validateFrontmatter(data: any, fileName: string): string[] {
+function validateFrontmatter(data: any, _fileName: string): string[] {
   const errors: string[] = [];
   const scheduleField = data.when ?? data.schedule;
   if (!scheduleField || typeof scheduleField !== "string") {

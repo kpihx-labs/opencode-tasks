@@ -1,8 +1,16 @@
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+import { Database } from "bun:sqlite";
 import { TaskDatabase } from "../db.js";
-import { readAllTasks } from "./read.js";
+import { DEFAULT_TASK_AGENT } from "../types.js";
+import { readAllTasks, readOpencodeTasksOptions } from "./read.js";
+
+const GOAL_KV_PREFIX = "plugin:006f00700065006e0063006f00640065002e0067006f0061006c:session:";
 
 export async function execTask(runId: string, isOneoff: boolean): Promise<void> {
   const db = new TaskDatabase();
+  const options = readOpencodeTasksOptions();
   try {
     let config: any;
 
@@ -13,14 +21,15 @@ export async function execTask(runId: string, isOneoff: boolean): Promise<void> 
         name: `oneoff-${task.id.slice(0, 8)}`,
         prompt: task.prompt,
         cwd: task.cwd,
-        sessionName: task.session_name,
+        session_name: task.session_name,
         model: task.model,
-        agent: task.agent,
+        agent: task.agent || options.configFlags.defaultAgent || DEFAULT_TASK_AGENT,
         permission: task.permission ? JSON.parse(task.permission) : undefined,
         timeoutMs: 3600000,
-        G: {}, B: { type: "until_guard_closes" },
+        G: {},
+        B: { type: "until_guard_closes" },
         F: { models: task.model ? [task.model] : [] },
-        J: { enabled: false }, L: { enabled: false },
+        J: { enabled: false },
         S: { role: "worker", children: [], activation: "manual" },
       };
     } else {
@@ -35,8 +44,12 @@ export async function execTask(runId: string, isOneoff: boolean): Promise<void> 
     await executeWorker(config, db, runId);
     db.completeTaskRun(runId, "completed");
   } catch (error) {
-    console.error(`Task execution failed: ${error instanceof Error ? error.message : String(error)}`);
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`Task execution failed: ${message}`);
+    try { db.completeTaskRun(runId, "failed", message); } catch {}
     throw error;
+  } finally {
+    db.close();
   }
 }
 
@@ -44,7 +57,9 @@ async function executeWorker(config: any, db: TaskDatabase, runId: string): Prom
   const { spawn } = require("node:child_process");
 
   // Resolve model via 3-constant fallback
-  const models: string[] = config.F?.models ?? (config.model ? [config.model] : []);
+  const models: string[] = process.env.OPENCODE_TASKS_OVERRIDE_MODEL
+    ? [process.env.OPENCODE_TASKS_OVERRIDE_MODEL]
+    : (config.F?.models ?? (config.model ? [config.model] : []));
   const responseWait = config.F?.response_wait_sec ?? 45;
   const testCount = config.F?.test_count ?? 5;
   const testInterval = config.F?.test_interval_sec ?? 1800;
@@ -63,35 +78,39 @@ async function executeWorker(config: any, db: TaskDatabase, runId: string): Prom
     return;
   }
 
-  // Resolve session via session_name map or create new
-  const args = ["run", "--format", "json", "--model", selected];
-  if (config.agent) args.push("--agent", config.agent);
-  let goalSessionId: string | null = null;
+  const agent = process.env.OPENCODE_TASKS_OVERRIDE_AGENT || config.agent || DEFAULT_TASK_AGENT;
+
+  // Resolve session via session_name map or create new.
+  // Pass --auto so non-interactive permissions not explicitly denied (edit, Write,
+  // shell mv/sed/kill/rm, subagents) are auto-approved rather than failing closed;
+  // explicit task/global `deny` rules are enforced by opencode-tasks's
+  // V2 `permission.hook("evaluate")`.
+  const args = [...getOpenCodeArgsPrefix(), "run", "--auto", "--format", "json", "--model", selected, "--agent", agent];
   if (config.session_name) {
     const mapping = db.getSessionMapping(config.session_name);
-    if (mapping) { args.push("--session", mapping.session_id); goalSessionId = mapping.session_id; }
-    else args.push("--title", config.session_name);
+    if (mapping) {
+      args.push("--session", mapping.session_id);
+    } else {
+      args.push("--title", config.session_name);
+    }
   } else {
     args.push("--title", `${config.name} - ${new Date().toISOString()}`);
   }
 
-  // Native /goal injection happens AFTER the child has started: OpenCode's goal
-  // plugin pauses goals found active at process start ("left by an earlier process").
-  // Injecting before spawn would therefore be immediately overwritten.
   const goalObjective: string | undefined = config.J?.enabled ? config.J?.objective : undefined;
-  let goalInjected = false;
-  if (config.permission) process.env.OPENCODE_PERMISSION = JSON.stringify(config.permission);
-  // timeout is enforced by the scheduler's SIGKILL reaper, not by `opencode run` (no such flag)
-  args.push(config.prompt);
+  let goalHandled = false;
+  // timeout is enforced by the scheduler's SIGKILL reaper, not by `opencode run`.
+  // `--` prevents prompts starting with `-` (e.g. markdown bullets) from being parsed as flags.
+  args.push("--", config.prompt);
 
   const cwd = expandPath(config.cwd);
 
-  // NO built-in loop. The loop is an OPTION disabled by default (config.L.loop.enabled=false).
-  // Continuity is driven by the native /goal judge: when the agent goes idle, OpenCode
-  // re-prompts it toward the active goal. The worker simply launches one opencode run
-  // in the persistent session; the scheduler re-invokes on the next tick if needed.
+  // Continuity is driven exclusively by OpenCode's native dynamic /goal judge
+  // (never static /loop). We inject /goal AT MOST ONCE at task launch, and skip
+  // injection if this session already has an active goal for the same objective.
   const child = spawn(getOpenCodeBin(), args, { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
   let buf = "";
+  let stderrBuf = "";
   child.stdout.on("data", (d: Buffer) => {
     buf += d.toString();
     let idx: number;
@@ -101,64 +120,74 @@ async function executeWorker(config: any, db: TaskDatabase, runId: string): Prom
       try {
         const ev = JSON.parse(line);
         const sid = ev.sessionID ?? ev.properties?.sessionID ?? ev.properties?.info?.id;
-        if (sid?.startsWith?.("ses_") && config.session_name) {
-          db.upsertSessionMapping(config.session_name, sid, config.name);
+        if (sid?.startsWith?.("ses_")) {
+          if (config.session_name) {
+            db.upsertSessionMapping(config.session_name, sid, config.name);
+          }
           db.setTaskRunSessionId(runId, sid);
-          // Inject the native /goal AFTER the child has started (the goal plugin
-          // pauses goals found active at process startup). Once per worker.
-          if (!goalInjected && goalObjective) {
-            goalInjected = true;
-            setNativeGoal(sid, goalObjective, config.name);
+          if (!goalHandled && goalObjective) {
+            goalHandled = true;
+            if (!hasActiveNativeGoal(sid, goalObjective)) {
+              setNativeGoal(sid, goalObjective, config.name);
+            } else {
+              console.log(`[${config.name}] native /goal already active in ${sid} — skipping duplicate launch injection`);
+            }
           }
         }
       } catch {}
     }
   });
-  child.stderr.on("data", (d: Buffer) => console.error(`[${config.name}] ${d.toString()}`));
-  await new Promise<void>((resolve) => child.on("close", () => resolve()));
-}
-
-function checkWindow(cwd: string): boolean {
-  // The DSI window script is the single source of truth. This machine has no
-  // `python` alias — only `python3`. Try both so the supervisor never mistakes
-  // a missing interpreter for a closed window (which caused premature exits).
-  const script = resolve(cwd, "scripts", "check_window.py");
-  for (const py of ["python3", "python"]) {
-    try {
-      require("node:child_process").execFileSync(py, [script], { encoding: "utf8", timeout: 10000 });
-      return true; // exit 0 = window open
-    } catch (err: any) {
-      // exit code 1 = window genuinely closed → stop; ENOENT = interpreter missing → try next
-      if (err?.status === 1) return false;
-      if (err?.code === "ENOENT") continue;
-      return false; // fail-safe on any other error
-    }
+  child.stderr.on("data", (d: Buffer) => {
+    const text = d.toString();
+    stderrBuf += text;
+    console.error(`[${config.name}] ${text}`);
+  });
+  const exitCode = await new Promise<number | null>((resolvePromise) => child.on("close", (code: number | null) => resolvePromise(code)));
+  if (exitCode !== 0) {
+    throw new Error(`opencode run exited with code ${exitCode}${stderrBuf.trim() ? `: ${stderrBuf.trim().slice(0, 200)}` : ""}`);
   }
-  return false;
 }
 
-import { homedir } from "node:os";
-import { resolve } from "node:path";
+function getOpenCodeArgsPrefix(): string[] {
+  const server = process.env.OPENCODE_SERVER_URL;
+  return server ? ["--server", server] : [];
+}
 
 function getOpenCodeBin(): string {
   return process.env.OPENCODE_BIN ?? resolve(homedir(), ".opencode", "bin", "opencode");
 }
 
+function hasActiveNativeGoal(sessionId: string, objective: string): boolean {
+  const dbPath = process.env.OPENCODE_DB ?? resolve(homedir(), ".local", "share", "opencode", "opencode.db");
+  if (!existsSync(dbPath)) return false;
+  const odb = new Database(dbPath, { readonly: true });
+  try {
+    const row = odb
+      .query("SELECT value FROM kv WHERE key = ?")
+      .get(`${GOAL_KV_PREFIX}${sessionId}`) as { value: string } | null;
+    if (!row?.value) return false;
+    const parsed = JSON.parse(row.value);
+    return parsed?.status === "active" && parsed?.objective === objective;
+  } catch {
+    return false;
+  } finally {
+    odb.close();
+  }
+}
+
 /**
- * Inject the NATIVE OpenCode /goal into a session through the same public API
- * the TUI itself uses: POST /api/session/:id/command {name:"goal", text}.
- * The objective comes from the task MD frontmatter (goal.objective) — no SQL,
- * no manual storage writes, no bricolage.
+ * Inject the NATIVE OpenCode /goal into a session once at task launch via
+ * POST /api/session/:id/command {name:"goal", text}.
  */
 function setNativeGoal(sessionId: string, objective: string, taskName: string): void {
   try {
     const payload = JSON.stringify({ name: "goal", text: objective });
     require("node:child_process").execFileSync(
       getOpenCodeBin(),
-      ["api", "POST", `/api/session/${sessionId}/command`, "--data", payload],
+      [...getOpenCodeArgsPrefix(), "api", "POST", `/api/session/${sessionId}/command`, "--data", payload],
       { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }
     );
-    console.log(`[${taskName}] native /goal injected into ${sessionId}`);
+    console.log(`[${taskName}] native /goal injected once at launch into ${sessionId}`);
   } catch (err: any) {
     const detail = err?.stderr?.toString?.()?.slice(0, 200) ?? String(err).slice(0, 200);
     console.error(`[${taskName}] FAILED to inject native /goal: ${detail}`);
@@ -175,7 +204,7 @@ function expandPath(p: string): string {
 async function probeModel(model: string, timeoutSec: number): Promise<boolean> {
   try {
     const result = require("node:child_process").execFileSync(
-      getOpenCodeBin(), ["models"], { encoding: "utf8", timeout: timeoutSec * 1000 }
+      getOpenCodeBin(), [...getOpenCodeArgsPrefix(), "models"], { encoding: "utf8", timeout: timeoutSec * 1000 }
     );
     return result.includes(model);
   } catch {
