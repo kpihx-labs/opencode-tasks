@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Standalone installer for opencode-tasks systemd user service & timer.
+# Standalone installer for opencode-task systemd user service & timer.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -67,7 +67,7 @@ export async function pauseTask(
 
 export async function resumeTask(
   taskName: string,
-  opts: { resumeGoal?: boolean; reason?: string } = {}
+  opts: { resumeGoal?: boolean; freshSession?: boolean; reason?: string } = {}
 ): Promise<{ ok: boolean; message: string; details: string[] }> {
   const { tasks } = readAllTasks();
   const task = tasks.find((t) => t.name === taskName);
@@ -79,7 +79,17 @@ export async function resumeTask(
   try {
     db.setTaskState(taskName, "active", opts.reason ?? "Resumed via CLI");
     const details: string[] = [];
-    if (opts.resumeGoal) {
+    if (opts.freshSession) {
+      // Clear first: --goal cannot meaningfully resume in a session we are
+      // about to discard, and the next launch will create a fresh one.
+      const cleared = db.deleteSessionMappingsForTask(taskName);
+      details.push(
+        cleared > 0
+          ? `cleared ${cleared} session mapping(s) — fresh session on next run`
+          : "fresh session on next run"
+      );
+    }
+    if (opts.resumeGoal && !opts.freshSession) {
       const sid = db.getTaskSessionId(taskName);
       if (sid && sendGoalCommand(sid, "resume")) {
         details.push(`resumed /goal in ${sid}`);
@@ -131,7 +141,7 @@ export async function cancelTaskRunByName(
 
 export async function runTaskNow(
   taskName: string,
-  opts: { force?: boolean; wait?: boolean; model?: string; agent?: string } = {}
+  opts: { force?: boolean; wait?: boolean; model?: string; agent?: string; freshSession?: boolean } = {}
 ): Promise<{ ok: boolean; message: string; runId?: string; pid?: number }> {
   const { tasks } = readAllTasks();
   const task = tasks.find((t) => t.name === taskName);
@@ -149,11 +159,11 @@ export async function runTaskNow(
       if (!task.enabled) {
         return {
           ok: false,
-          message: `Task "${taskName}" is paused (use \`opencode tasks resume ${taskName}\` or pass \`--force\`)`,
+          message: `Task "${taskName}" is paused (use \`opencode-task resume ${taskName}\` or pass \`--force\`)`,
         };
       }
       const regime = new RegimeEvaluator({
-        T: { cron: task.when },
+        T: task.T,
         G: task.G,
         B: task.B,
         F: task.F,
@@ -168,6 +178,11 @@ export async function runTaskNow(
       }
     }
 
+    // --new drops the mapping before the worker resolves its session, so both
+    // detached and --wait launches create a brand-new OpenCode session.
+    const freshNote = opts.freshSession ? " (fresh session)" : "";
+    if (opts.freshSession) db.deleteSessionMappingsForTask(taskName);
+
     const run = db.createTaskRun(taskName);
     if (opts.wait) {
       db.setTaskRunPid(run.id, process.pid);
@@ -175,7 +190,7 @@ export async function runTaskNow(
       if (opts.model) process.env.OPENCODE_TASKS_OVERRIDE_MODEL = opts.model;
       if (opts.agent) process.env.OPENCODE_TASKS_OVERRIDE_AGENT = opts.agent;
       await execTask(run.id, false);
-      return { ok: true, message: `Task "${taskName}" finished (run ${run.id})`, runId: run.id };
+      return { ok: true, message: `Task "${taskName}" finished (run ${run.id})${freshNote}`, runId: run.id };
     }
 
     const childEnv: Record<string, string> = { ...(process.env as Record<string, string>) };
@@ -195,7 +210,7 @@ export async function runTaskNow(
     db.setTaskRunPid(run.id, child.pid);
     return {
       ok: true,
-      message: `Spawned "${taskName}" (PID ${child.pid}, run ${run.id})`,
+      message: `Spawned "${taskName}" (PID ${child.pid}, run ${run.id})${freshNote}`,
       runId: run.id,
       pid: child.pid,
     };

@@ -1,10 +1,10 @@
-// OpenCode 2 registration + flags for opencode-tasks.
+// OpenCode 2 registration + flags for opencode-task.
 // Add this entry to the "plugins" array of ~/.config/opencode/opencode.jsonc.
 
 {
   "plugins": [
     {
-      "package": "file:///path/to/opencode-tasks",
+      "package": "file:///path/to/opencode-task",
       "options": {
         "tasksDir": "{env:HOME}/.config/opencode/tasks",
         "configFlags": {

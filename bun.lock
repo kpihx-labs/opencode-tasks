@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@kpihx/opencode-tasks",
+      "name": "@kpihx/opencode-task",
       "dependencies": {
         "better-sqlite3": "^9.4.3",
         "cron-parser": "^4.9.0",

@@ -34,12 +34,14 @@ export function listTasksData(options: { state?: string; limit?: number } = {}) 
       const running = db.hasRunningTask(t.name);
       const lastRun = db.getLastTaskRun(t.name);
       const mapping = t.session_name ? db.getSessionMapping(t.session_name) : null;
-      const regime = new RegimeEvaluator({ T: { cron: t.when }, G: t.G, B: t.B, F: t.F, J: t.J, S: t.S });
+      const regime = new RegimeEvaluator({ T: t.T, G: t.G, B: t.B, F: t.F, J: t.J, S: t.S });
       const guardOpen = regime.evaluateGuard();
       let nextTrigger: string | null = null;
-      try {
-        nextTrigger = getNextRunTime(t.when).toISOString();
-      } catch {}
+      if (t.when) {
+        try {
+          nextTrigger = getNextRunTime(t.when).toISOString();
+        } catch {}
+      }
 
       const effectiveState = running ? "running" : t.enabled ? "active" : "paused";
       return {
@@ -50,6 +52,8 @@ export function listTasksData(options: { state?: string; limit?: number } = {}) 
         running,
         agent: t.agent,
         when: t.when,
+        schedule: t.scheduleText,
+        scheduleKind: t.schedule.kind,
         guardOpen,
         nextTrigger,
         goalEnabled: Boolean(t.J?.enabled),
@@ -99,7 +103,7 @@ export function listTasks(options: { status?: string; state?: string; format?: s
 
   const rows = items.map((t) => {
     const guardBadge = t.guardOpen ? ui.green("open") : ui.yellow("closed");
-    const sched = `${t.when} ${ui.dim("(")}${guardBadge}${ui.dim(")")}`;
+    const sched = `${t.schedule} ${ui.dim("(")}${guardBadge}${ui.dim(")")}`;
     const next = t.enabled && t.nextTrigger ? formatRelativeTime(t.nextTrigger) : ui.dim("—");
     const last = t.lastRun
       ? `${formatStateBadge(t.lastRun.status)} ${ui.dim(formatRelativeTime(t.lastRun.startedAt))}`
@@ -133,12 +137,14 @@ export function formatTaskShow(taskName: string, format = "text"): string {
     const runs = db.getRecentTaskRuns(5, taskName);
     const mapping = task.session_name ? db.getSessionMapping(task.session_name) : null;
     const goalState = readNativeGoalState(mapping?.session_id);
-    const regime = new RegimeEvaluator({ T: { cron: task.when }, G: task.G, B: task.B, F: task.F, J: task.J, S: task.S });
+    const regime = new RegimeEvaluator({ T: task.T, G: task.G, B: task.B, F: task.F, J: task.J, S: task.S });
     const guardOpen = regime.evaluateGuard();
     let nextTrigger: string | null = null;
-    try {
-      nextTrigger = getNextRunTime(task.when).toISOString();
-    } catch {}
+    if (task.when) {
+      try {
+        nextTrigger = getNextRunTime(task.when).toISOString();
+      } catch {}
+    }
 
     const effectiveState = running ? "running" : task.enabled ? "active" : "paused";
 
@@ -154,6 +160,8 @@ export function formatTaskShow(taskName: string, format = "text"): string {
           frontmatterEnabled: task.frontmatterEnabled,
           cwd: task.cwd,
           agent: task.agent,
+          schedule: task.schedule,
+          scheduleText: task.scheduleText,
           timeout: task.timeoutText,
           sessionName: task.session_name ?? null,
           sessionId: mapping?.session_id ?? null,
@@ -185,7 +193,7 @@ export function formatTaskShow(taskName: string, format = "text"): string {
       kv("Agent", task.agent),
       kv("Timeout", task.timeoutText),
       kv("Session", `${task.session_name ?? "ephemeral"}${mapping ? ` (${ui.cyan(mapping.session_id)})` : ""}`),
-      kv("T Trigger", `${task.when}${nextTrigger ? ui.dim(`  next: ${nextTrigger} (${formatRelativeTime(nextTrigger)})`) : ""}`),
+      kv("Schedule", `${task.scheduleText}${nextTrigger ? ui.dim(`  next: ${nextTrigger} (${formatRelativeTime(nextTrigger)})`) : ""}`),
       kv("G Guard", `${guardOpen ? ui.green("OPEN") : ui.yellow("CLOSED")}  ${ui.dim(JSON.stringify(task.G))}`),
       kv("B Budget", JSON.stringify(task.B)),
       kv("F Fallback", JSON.stringify(task.F?.models ?? [])),

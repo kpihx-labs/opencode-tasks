@@ -1,6 +1,13 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import matter from "gray-matter";
+import {
+  normalizeSchedule,
+  scheduleBudget,
+  scheduleGuard,
+  scheduleTrigger,
+  validateSchedule,
+} from "../scheduler.js";
 import { DEFAULT_TASK_AGENT } from "../types.js";
 
 export function parseTimeout(input: string): number {
@@ -21,12 +28,17 @@ export function parseTaskFile(filePath: string, defaultAgent = DEFAULT_TASK_AGEN
     throw new Error(`Invalid task file "${fileName}":\n  - ${errors.join("\n  - ")}`);
   }
   const name = fileName.replace(/\.md$/, "");
-  const fallbackModels =
-    fm.fallback?.models ?? fm.models ?? (fm.model ? (Array.isArray(fm.model) ? fm.model : [fm.model]) : []);
+
+  // Polymorphic `schedule` is the single source of truth for trigger, windows
+  // and on_close. Legacy `when` / `guard.allowed_windows` still normalize.
+  const schedule = normalizeSchedule(fm);
+
+  // `models` is declared exactly once, at top level; `fallback` holds only the
+  // 3 timing parameters and reuses this chain (legacy `model` is a single-model alias).
+  const fallbackModels = fm.models ?? (fm.model ? (Array.isArray(fm.model) ? fm.model : [fm.model]) : []);
   return {
     name,
     description: fm.description ?? name,
-    when: fm.when ?? fm.schedule,
     cwd: fm.cwd,
     session_name: fm.session_name,
     model: fm.model,
@@ -37,10 +49,13 @@ export function parseTaskFile(filePath: string, defaultAgent = DEFAULT_TASK_AGEN
     enabled: fm.enabled ?? true,
     prompt: body.trim(),
     filePath,
+    schedule,
+    scheduleText: schedule.display,
+    when: schedule.cron, // display/back-compat; null for continuous window tasks
     // 6-dimension regime (T, G, B, F, J, S) — /loop purged
-    T: { cron: fm.when ?? fm.schedule },
-    G: fm.guard ?? {},
-    B: fm.budget ?? { type: "until_guard_closes" },
+    T: scheduleTrigger(schedule),
+    G: scheduleGuard(schedule, fm),
+    B: scheduleBudget(schedule, fm),
     F: {
       ...(fm.fallback ?? {}),
       models: fallbackModels,
@@ -52,9 +67,14 @@ export function parseTaskFile(filePath: string, defaultAgent = DEFAULT_TASK_AGEN
 
 function validateFrontmatter(data: any, _fileName: string): string[] {
   const errors: string[] = [];
-  const scheduleField = data.when ?? data.schedule;
-  if (!scheduleField || typeof scheduleField !== "string") {
-    errors.push("Missing or invalid 'when' (or legacy 'schedule') field");
+  const schedule = normalizeSchedule(data);
+  errors.push(...validateSchedule(schedule));
+
+  if (data.schedule !== undefined && typeof data.schedule !== "string" && typeof data.schedule !== "object") {
+    errors.push("Invalid 'schedule' field (expected a cron string or a window object)");
+  }
+  if (data.when !== undefined && typeof data.when !== "string") {
+    errors.push("Invalid legacy 'when' field (expected a cron string)");
   }
   if (!data.cwd || typeof data.cwd !== "string") {
     errors.push("Missing or invalid 'cwd' field");
@@ -64,6 +84,16 @@ function validateFrontmatter(data: any, _fileName: string): string[] {
   }
   if (data.model !== undefined && typeof data.model !== "string" && !Array.isArray(data.model)) {
     errors.push("Invalid 'model' field (must be a string or array)");
+  }
+  if (data.models !== undefined && (!Array.isArray(data.models) || data.models.some((m: any) => typeof m !== "string"))) {
+    errors.push("Invalid 'models' field (must be an array of strings)");
+  }
+  if (data.fallback !== undefined) {
+    if (typeof data.fallback !== "object" || Array.isArray(data.fallback)) {
+      errors.push("Invalid 'fallback' field (expected an object of timing parameters)");
+    } else if (data.fallback.models !== undefined) {
+      errors.push("Invalid 'fallback.models' — declare models once at top level via 'models'");
+    }
   }
   if (data.agent !== undefined && typeof data.agent !== "string") {
     errors.push("Invalid 'agent' field (must be a string)");

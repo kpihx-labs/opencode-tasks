@@ -11,8 +11,8 @@ import { DEFAULT_TASK_AGENT } from "../types.js";
 import { expandConfigPath, getDefaultDbPath, readAllTasks, readOpencodeTasksOptions } from "./read.js";
 import { formatRelativeTime, formatStateBadge, formatTable, ui } from "./ui.js";
 
-const SYSTEMD_SERVICE = "opencode-tasks.service";
-const SYSTEMD_TIMER = "opencode-tasks.timer";
+const SYSTEMD_SERVICE = "opencode-task.service";
+const SYSTEMD_TIMER = "opencode-task.timer";
 const CLI_ENTRY_PATH = resolve(import.meta.dirname, "..", "dist", "cli.js");
 
 async function promptLine(rl: readline.Interface, label: string, def?: string): Promise<string> {
@@ -24,7 +24,8 @@ async function promptLine(rl: readline.Interface, label: string, def?: string): 
 export async function createTaskCommand(
   name: string,
   opts: {
-    when?: string;
+    schedule?: string;
+    when?: string; // legacy alias for --schedule
     cwd?: string;
     prompt?: string;
     agent?: string;
@@ -47,13 +48,14 @@ export async function createTaskCommand(
     return { ok: false, message: `Task "${name}" already exists at ${filePath}` };
   }
 
-  let { when, cwd, prompt, agent, model, goal, session, timeout, description } = opts;
+  let { schedule, when, cwd, prompt, agent, model, goal, session, timeout, description } = opts;
+  schedule = schedule ?? when; // canonical wins; legacy --when is accepted
 
-  if ((!when || !prompt) && process.stdin.isTTY) {
+  if ((!schedule || !prompt) && process.stdin.isTTY) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     try {
       description = description ?? (await promptLine(rl, "Description", name));
-      when = when ?? (await promptLine(rl, "Cron schedule (when)", "0 9 * * *"));
+      schedule = schedule ?? (await promptLine(rl, "Cron schedule (schedule)", "0 9 * * *"));
       cwd = cwd ?? (await promptLine(rl, "Working directory (cwd)", process.cwd()));
       agent = agent ?? (await promptLine(rl, "Agent", pluginOpts.configFlags.defaultAgent));
       model = model ?? (await promptLine(rl, "Model(s), comma-separated", "opencode-go/hy4-flash-free"));
@@ -66,12 +68,12 @@ export async function createTaskCommand(
     }
   }
 
-  if (!when) return { ok: false, message: "Missing --when <cron> (e.g. --when '10 18 * * *')" };
+  if (!schedule) return { ok: false, message: "Missing --schedule <cron> (e.g. --schedule '10 18 * * *')" };
   if (!prompt) return { ok: false, message: "Missing --prompt <text>" };
   try {
-    getNextRunTime(when);
+    getNextRunTime(schedule);
   } catch (err: any) {
-    return { ok: false, message: `Invalid cron expression "${when}": ${err?.message ?? err}` };
+    return { ok: false, message: `Invalid cron expression "${schedule}": ${err?.message ?? err}` };
   }
   if (timeout) {
     try {
@@ -84,7 +86,7 @@ export async function createTaskCommand(
   const models = (model ? model.split(",") : ["opencode-go/hy4-flash-free"]).map((s) => s.trim()).filter(Boolean);
   const fm: Record<string, any> = {
     description: description ?? name,
-    when,
+    schedule,
     cwd: cwd ?? process.cwd(),
     session_name: session ?? name,
     agent: agent ?? pluginOpts.configFlags.defaultAgent ?? DEFAULT_TASK_AGENT,
@@ -112,7 +114,8 @@ export async function createTaskCommand(
 export async function editTaskCommand(
   name: string,
   updates: {
-    when?: string;
+    schedule?: string;
+    when?: string; // legacy alias for --schedule
     cwd?: string;
     agent?: string;
     model?: string;
@@ -135,9 +138,11 @@ export async function editTaskCommand(
 
   const parsed = matter(readFileSync(task.filePath, "utf8"));
   const fm: Record<string, any> = { ...parsed.data };
-  if (updates.when) {
-    getNextRunTime(updates.when);
-    fm.when = updates.when;
+  const scheduleUpdate = updates.schedule ?? updates.when;
+  if (scheduleUpdate) {
+    getNextRunTime(scheduleUpdate);
+    fm.schedule = scheduleUpdate;
+    delete fm.when; // migrate legacy cron alias to the canonical field
   }
   if (updates.cwd) fm.cwd = updates.cwd;
   if (updates.agent) fm.agent = updates.agent;
@@ -147,9 +152,8 @@ export async function editTaskCommand(
     fm.timeout = updates.timeout;
   }
   if (updates.model) {
-    const models = updates.model.split(",").map((s) => s.trim()).filter(Boolean);
-    fm.models = models;
-    if (fm.fallback && typeof fm.fallback === "object") fm.fallback.models = models;
+    // Single source of truth: top-level `models` (fallback reuses it at parse time).
+    fm.models = updates.model.split(",").map((s) => s.trim()).filter(Boolean);
   }
   if (updates.goal !== undefined) {
     if (updates.goal === "" || updates.goal === "off" || updates.goal === "false") {
@@ -434,17 +438,17 @@ export function runDoctor(opts: { fix?: boolean; format?: string } = {}): { ok: 
   // 2. opencode.jsonc plugin registration
   if (existsSync(pluginOpts.configPath)) {
     const raw = readFileSync(pluginOpts.configPath, "utf8");
-    const hasPlugin = raw.includes("opencode-tasks");
+    const hasPlugin = raw.includes("opencode-task");
     checks.push({
       name: "opencode.jsonc",
       status: hasPlugin ? "ok" : "warn",
-      detail: hasPlugin ? `Registered in ${pluginOpts.configPath}` : `opencode-tasks not found in ${pluginOpts.configPath}`,
+      detail: hasPlugin ? `Registered in ${pluginOpts.configPath}` : `opencode-task not found in ${pluginOpts.configPath}`,
     });
   } else {
     checks.push({ name: "opencode.jsonc", status: "warn", detail: `Config not found: ${pluginOpts.configPath}` });
   }
 
-  // 3. Parse tasks & validate cwd/cron
+  // 3. Parse tasks & validate cwd / polymorphic schedule
   const { tasks, errors } = readAllTasks();
   for (const e of errors) {
     checks.push({ name: `task:${e.file}`, status: "error", detail: e.error });
@@ -454,12 +458,20 @@ export function runDoctor(opts: { fix?: boolean; format?: string } = {}): { ok: 
     if (!existsSync(cwdPath)) {
       checks.push({ name: `task:${t.name}:cwd`, status: "error", detail: `Directory missing: ${cwdPath}` });
     } else {
-      checks.push({ name: `task:${t.name}`, status: "ok", detail: `valid (${t.agent}, ${t.when})` });
+      checks.push({ name: `task:${t.name}`, status: "ok", detail: `valid (${t.agent}, ${t.scheduleText})` });
     }
-    try {
-      getNextRunTime(t.when);
-    } catch (err: any) {
-      checks.push({ name: `task:${t.name}:cron`, status: "error", detail: `Invalid cron "${t.when}": ${err?.message ?? err}` });
+    if (t.schedule.kind === "window") {
+      checks.push({
+        name: `task:${t.name}:window`,
+        status: "ok",
+        detail: `${t.schedule.windows.length} window(s) in ${t.schedule.timezone} (on_close:${t.schedule.onClose})`,
+      });
+    } else {
+      try {
+        getNextRunTime(t.when);
+      } catch (err: any) {
+        checks.push({ name: `task:${t.name}:cron`, status: "error", detail: `Invalid cron "${t.when}": ${err?.message ?? err}` });
+      }
     }
   }
 
@@ -487,7 +499,7 @@ export function runDoctor(opts: { fix?: boolean; format?: string } = {}): { ok: 
       checks.push({
         name: "stale-runs",
         status: dead.length ? "warn" : "ok",
-        detail: dead.length ? `${dead.length} dead running row(s) — run \`opencode tasks doctor --fix\`` : "Clean",
+        detail: dead.length ? `${dead.length} dead running row(s) — run \`opencode-task doctor --fix\`` : "Clean",
       });
     }
   } finally {
@@ -590,7 +602,7 @@ export function installServiceCommand(opts: { enable?: boolean } = {}): { ok: bo
     }
     lines.push(`Enabled & started ${SYSTEMD_TIMER}`);
   } else {
-    lines.push(`Run \`opencode tasks service enable\` to start the 60s timer.`);
+    lines.push(`Run \`opencode-task service enable\` to start the 60s timer.`);
   }
 
   return { ok: true, output: lines.join("\n") };

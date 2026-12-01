@@ -57,7 +57,7 @@ export function readOpencodeTasksOptions(override?: any): OpencodeTasksPluginOpt
       const cfg = JSON.parse(stripJsoncComments(readFileSync(configPath, "utf8")));
       const plugins = Array.isArray(cfg?.plugins) ? cfg.plugins : [];
       const entry = plugins.find(
-        (p: any) => typeof p === "object" && typeof p?.package === "string" && p.package.includes("opencode-tasks")
+        (p: any) => typeof p === "object" && typeof p?.package === "string" && p.package.includes("opencode-task")
       );
       if (entry?.options && typeof entry.options === "object") {
         opts = entry.options;

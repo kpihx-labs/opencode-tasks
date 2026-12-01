@@ -20,6 +20,18 @@ export interface TaskRunRecord {
   session_id: string | null;
   error: string | null;
   pid: number | null;
+  /** "full" injects the task brief; "resume" sends only a short continuation nudge. */
+  prompt_mode: "full" | "resume" | string | null;
+}
+
+export interface GuardStateRecord {
+  task_name: string;
+  window_key: string;
+  launches: number;
+  recoveries: number;
+  last_launch_at: string | null;
+  last_outcome: "completed" | "failed" | null;
+  updated_at: string;
 }
 
 export interface SessionMapRecord {
@@ -79,7 +91,24 @@ export class TaskDatabase {
         status TEXT NOT NULL DEFAULT 'pending',
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
+
+      -- Anti-loop circuit breaker: one launch per continuous window generation,
+      -- plus a bounded number of resume-mode recoveries after a crashed run.
+      CREATE TABLE IF NOT EXISTS task_guard_state (
+        task_name TEXT PRIMARY KEY,
+        window_key TEXT NOT NULL DEFAULT '',
+        launches INTEGER NOT NULL DEFAULT 0,
+        recoveries INTEGER NOT NULL DEFAULT 0,
+        last_launch_at TEXT,
+        last_outcome TEXT,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
     `);
+    // Additive migration for databases created before prompt_mode existed.
+    const cols = this.db.prepare("PRAGMA table_info(task_runs)").all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "prompt_mode")) {
+      this.db.exec("ALTER TABLE task_runs ADD COLUMN prompt_mode TEXT NOT NULL DEFAULT 'full'");
+    }
   }
 
   // ===== Runtime Task State (keeps git-tracked .md clean on pause/resume) =====
@@ -185,12 +214,15 @@ export class TaskDatabase {
       .all(...params) as TaskRunRecord[];
   }
 
-  createTaskRun(taskName: string): { id: string; started_at: string } {
+  createTaskRun(
+    taskName: string,
+    options: { promptMode?: "full" | "resume"; startedAt?: string } = {}
+  ): { id: string; started_at: string } {
     const id = crypto.randomUUID();
-    const started_at = new Date().toISOString();
+    const started_at = options.startedAt ?? new Date().toISOString();
     this.db
-      .prepare("INSERT INTO task_runs (id, task_name, started_at, status) VALUES (?, ?, ?, 'running')")
-      .run(id, taskName, started_at);
+      .prepare("INSERT INTO task_runs (id, task_name, started_at, status, prompt_mode) VALUES (?, ?, ?, 'running', ?)")
+      .run(id, taskName, started_at, options.promptMode ?? "full");
     return { id, started_at };
   }
 
@@ -212,13 +244,60 @@ export class TaskDatabase {
     this.db.prepare("UPDATE task_runs SET session_id = ? WHERE id = ?").run(sessionId, runId);
   }
 
-  completeTaskRun(runId: string, status: "completed" | "failed", error?: string): void {
+  completeTaskRun(runId: string, status: "completed" | "failed", error?: string, completedAt?: string): void {
+    const run = this.db.prepare("SELECT task_name FROM task_runs WHERE id = ?").get(runId) as { task_name: string } | null;
     this.db
       .prepare(
         `UPDATE task_runs SET completed_at = ?, status = ?, error = ?
          WHERE id = ?`
       )
-      .run(new Date().toISOString(), status, error ?? null, runId);
+      .run(completedAt ?? new Date().toISOString(), status, error ?? null, runId);
+    // Keep the anti-loop state's last outcome in sync. One-off tasks have no
+    // task_runs row, so this is a no-op for them.
+    if (run?.task_name) this.recordOutcome(run.task_name, status);
+  }
+
+  // ===== Anti-loop guard state =====
+  getGuardState(taskName: string): GuardStateRecord | null {
+    return this.db.prepare("SELECT * FROM task_guard_state WHERE task_name = ?").get(taskName) as GuardStateRecord | null;
+  }
+
+  /**
+   * Record a launch in `windowKey`. A new key starts a fresh counter (new cron
+   * interval or newly opened continuous window); a resume-mode launch consumes
+   * one of the bounded recovery attempts.
+   */
+  recordLaunch(taskName: string, windowKey: string, mode: "full" | "resume", now = new Date().toISOString()): void {
+    const existing = this.getGuardState(taskName);
+    const sameWindow = existing?.window_key === windowKey;
+    const launches = (sameWindow ? existing!.launches : 0) + 1;
+    const recoveries = (sameWindow ? existing!.recoveries : 0) + (mode === "resume" ? 1 : 0);
+    this.db
+      .prepare(
+        `INSERT INTO task_guard_state
+           (task_name, window_key, launches, recoveries, last_launch_at, last_outcome, updated_at)
+         VALUES (?, ?, ?, ?, ?, NULL, ?)
+         ON CONFLICT(task_name) DO UPDATE SET
+           window_key = excluded.window_key,
+           launches = excluded.launches,
+           recoveries = excluded.recoveries,
+           last_launch_at = excluded.last_launch_at,
+           last_outcome = NULL,
+           updated_at = excluded.updated_at`
+      )
+      .run(taskName, windowKey, launches, recoveries, now, now);
+  }
+
+  recordOutcome(taskName: string, outcome: "completed" | "failed", now = new Date().toISOString()): void {
+    if (!this.getGuardState(taskName)) return;
+    this.db
+      .prepare("UPDATE task_guard_state SET last_outcome = ?, updated_at = ? WHERE task_name = ?")
+      .run(outcome, now, taskName);
+  }
+
+  /** Called when a window closes so the next open window starts fresh. */
+  clearGuardState(taskName: string): void {
+    this.db.prepare("DELETE FROM task_guard_state WHERE task_name = ?").run(taskName);
   }
 
   // ===== One-off Tasks =====
@@ -282,13 +361,23 @@ export class TaskDatabase {
       .run(sessionName, sessionId, taskName ?? null);
   }
 
+  /**
+   * Drop every session_map row owned by a task. `execTask` falls back to
+   * `--title <session_name>` when no mapping exists, so a cleared task starts
+   * cleanly in a brand-new OpenCode session on its next run.
+   */
+  deleteSessionMappingsForTask(taskName: string): number {
+    const result = this.db.prepare("DELETE FROM session_map WHERE task_name = ?").run(taskName);
+    return Number(result.changes);
+  }
+
   // ===== Cleanup =====
-  cleanupStaleRuns(): number {
+  cleanupStaleRuns(now: Date = new Date()): number {
     const running = this.db
       .prepare("SELECT id, pid, started_at FROM task_runs WHERE status = 'running'")
       .all() as Array<{ id: string; pid: number | null; started_at: string }>;
     let cleaned = 0;
-    const nowMs = Date.now();
+    const nowMs = now.getTime();
     for (const run of running) {
       if (!run.pid) {
         const ageMs = nowMs - new Date(run.started_at).getTime();

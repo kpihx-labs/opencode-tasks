@@ -1,18 +1,17 @@
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { Database } from "bun:sqlite";
 import { TaskDatabase } from "../db.js";
 import { DEFAULT_TASK_AGENT } from "../types.js";
+import { RESUME_PROMPT, type PromptMode } from "./launch-guard.js";
+import { readNativeGoalState } from "./list.js";
 import { readAllTasks, readOpencodeTasksOptions } from "./read.js";
-
-const GOAL_KV_PREFIX = "plugin:006f00700065006e0063006f00640065002e0067006f0061006c:session:";
 
 export async function execTask(runId: string, isOneoff: boolean): Promise<void> {
   const db = new TaskDatabase();
   const options = readOpencodeTasksOptions();
   try {
     let config: any;
+    let promptMode: PromptMode = "full";
 
     if (isOneoff) {
       const task = db.getOneoffTask(runId);
@@ -39,9 +38,10 @@ export async function execTask(runId: string, isOneoff: boolean): Promise<void> 
       const task = tasks.find((t) => t.name === run.task_name);
       if (!task) throw new Error(`Task not found: ${run.task_name}`);
       config = task;
+      promptMode = run.prompt_mode === "resume" ? "resume" : "full";
     }
 
-    await executeWorker(config, db, runId);
+    await executeWorker(config, db, runId, promptMode);
     db.completeTaskRun(runId, "completed");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -53,7 +53,7 @@ export async function execTask(runId: string, isOneoff: boolean): Promise<void> 
   }
 }
 
-async function executeWorker(config: any, db: TaskDatabase, runId: string): Promise<void> {
+async function executeWorker(config: any, db: TaskDatabase, runId: string, promptMode: PromptMode): Promise<void> {
   const { spawn } = require("node:child_process");
 
   // Resolve model via 3-constant fallback
@@ -83,7 +83,7 @@ async function executeWorker(config: any, db: TaskDatabase, runId: string): Prom
   // Resolve session via session_name map or create new.
   // Pass --auto so non-interactive permissions not explicitly denied (edit, Write,
   // shell mv/sed/kill/rm, subagents) are auto-approved rather than failing closed;
-  // explicit task/global `deny` rules are enforced by opencode-tasks's
+  // explicit task/global `deny` rules are enforced by opencode-task's
   // V2 `permission.hook("evaluate")`.
   const args = [...getOpenCodeArgsPrefix(), "run", "--auto", "--format", "json", "--model", selected, "--agent", agent];
   if (config.session_name) {
@@ -99,9 +99,14 @@ async function executeWorker(config: any, db: TaskDatabase, runId: string): Prom
 
   const goalObjective: string | undefined = config.J?.enabled ? config.J?.objective : undefined;
   let goalHandled = false;
+  // A resume launch follows a crashed worker. It must never re-send the full
+  // (multi-KB) task brief into the same session — only a short nudge that lets
+  // the existing /goal and session state carry the continuity.
+  const prompt = promptMode === "resume" ? RESUME_PROMPT : config.prompt;
+  console.log(`[${config.name}] prompt mode: ${promptMode} (${prompt.length} chars)`);
   // timeout is enforced by the scheduler's SIGKILL reaper, not by `opencode run`.
   // `--` prevents prompts starting with `-` (e.g. markdown bullets) from being parsed as flags.
-  args.push("--", config.prompt);
+  args.push("--", prompt);
 
   const cwd = expandPath(config.cwd);
 
@@ -128,6 +133,8 @@ async function executeWorker(config: any, db: TaskDatabase, runId: string): Prom
           if (!goalHandled && goalObjective) {
             goalHandled = true;
             if (!hasActiveNativeGoal(sid, goalObjective)) {
+              // On a bounded recovery the goal may have been lost with the
+              // crashed server; re-arm it once, never on every tick.
               setNativeGoal(sid, goalObjective, config.name);
             } else {
               console.log(`[${config.name}] native /goal already active in ${sid} — skipping duplicate launch injection`);
@@ -158,21 +165,8 @@ function getOpenCodeBin(): string {
 }
 
 function hasActiveNativeGoal(sessionId: string, objective: string): boolean {
-  const dbPath = process.env.OPENCODE_DB ?? resolve(homedir(), ".local", "share", "opencode", "opencode.db");
-  if (!existsSync(dbPath)) return false;
-  const odb = new Database(dbPath, { readonly: true });
-  try {
-    const row = odb
-      .query("SELECT value FROM kv WHERE key = ?")
-      .get(`${GOAL_KV_PREFIX}${sessionId}`) as { value: string } | null;
-    if (!row?.value) return false;
-    const parsed = JSON.parse(row.value);
-    return parsed?.status === "active" && parsed?.objective === objective;
-  } catch {
-    return false;
-  } finally {
-    odb.close();
-  }
+  const goal = readNativeGoalState(sessionId);
+  return !!goal && goal.status === "active" && (!objective || goal.objective === objective);
 }
 
 /**

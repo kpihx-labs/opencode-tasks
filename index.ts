@@ -1,5 +1,5 @@
 /**
- * OpenCode 2 plugin entry point — Scheduled Tasks (opencode-tasks).
+ * OpenCode 2 plugin entry point — Scheduled Tasks (opencode-task).
  *
  * 6-dimensional regime: T(trigger), G(guard), B(budget), F(fallback), J(goal), S(spawn).
  * /loop is purged: continuity uses OpenCode's native dynamic /goal judge.
@@ -8,7 +8,6 @@ import { appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Plugin } from "@opencode/plugin";
-import { registerTasksCommands } from "./src/commands/index.ts";
 import { readAllTasks } from "./src/cli/read.ts";
 import { TaskDatabase, getDefaultDbPath } from "./src/db.ts";
 
@@ -27,12 +26,14 @@ function matchRule(action: string, resources: string[], rule: any): boolean {
 }
 
 export default Plugin.define({
-  id: "opencode-tasks",
+  id: "opencode-task",
   async setup(ctx: any) {
     const bootDb = new TaskDatabase();
     bootDb.close();
 
-    await registerTasksCommands(ctx);
+    // Slash command is the singular markdown command at
+    // ~/.config/opencode/commands/task.md — the plugin deliberately registers
+    // no slash command so `/tasks` is never proposed alongside `/task`.
 
     // Enforce per-task `permission` frontmatter rules natively in OpenCode 2
     if (ctx?.permission?.hook) {
@@ -72,7 +73,7 @@ export default Plugin.define({
       });
     }
 
-    trace("boot", "opencode-tasks ready", { db: getDefaultDbPath() });
+    trace("boot", "opencode-task ready", { db: getDefaultDbPath() });
     return () => {};
   },
 });
@@ -81,11 +82,26 @@ function trace(scope: string, message: string, extra?: unknown): void {
   if (process.env.OPENCODE_TASKS_DEBUG !== "1") return;
   try {
     const suffix = extra === undefined ? "" : ` ${JSON.stringify(extra)}`;
-    const logPath = process.env.OPENCODE_TASKS_LOG ?? join(tmpdir(), "opencode-tasks.log");
+    const logPath = process.env.OPENCODE_TASKS_LOG ?? join(tmpdir(), "opencode-task.log");
     appendFileSync(logPath, `${new Date().toISOString()} [${scope}] ${message}${suffix}\n`);
   } catch {}
 }
 
 export { TaskDatabase, getDefaultDbPath } from "./src/db.ts";
-export { RegimeEvaluator, parseTaskFrontmatter, parseTimeout, getNextRunTime, getPreviousRunTime, isDue, DEFAULT_TASK_TIMEOUT_MS } from "./src/scheduler.ts";
+export {
+  RegimeEvaluator,
+  parseTaskFrontmatter,
+  parseTimeout,
+  getNextRunTime,
+  getPreviousRunTime,
+  isDue,
+  isScheduleDue,
+  isWithinWindows,
+  normalizeSchedule,
+  scheduleBudget,
+  scheduleGuard,
+  scheduleTrigger,
+  validateSchedule,
+  DEFAULT_TASK_TIMEOUT_MS,
+} from "./src/scheduler.ts";
 export { readAllTasks, readOpencodeTasksOptions } from "./src/cli/read.ts";
