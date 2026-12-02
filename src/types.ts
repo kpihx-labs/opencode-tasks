@@ -52,27 +52,33 @@ export const FallbackConfig = ModelFallbackConfig.extend({
 export const GoalConfig = z.object({
   enabled: z.boolean().default(false),
   objective: z.string().optional(),
-  checkin_minutes: z.number().int().positive().default(30),
-  evaluator: z.enum(["k2_crossfit", "custom"]).default("k2_crossfit"),
+  // Declarative only: `target_score` is not read by this plugin. Continuity/
+  // scoring is owned by OpenCode's native /goal judge, so it remains passive
+  // metadata that surfaces in `show`/`list` output.
   target_score: z.number().min(0).max(1).optional(),
 });
 
-export const SpawnRole = z.enum(["orchestrator", "worker", "idle"]);
-export const TaskState = z.enum(["idle", "running", "paused", "completed", "failed"]);
-
-export const SpawnConfig = z.object({
-  role: SpawnRole.default("worker"),
-  children: z.array(z.string()).default([]),
-  activation: z.enum(["manual", "auto", "scheduled"]).default("manual"),
+// Graceful wrap-up: injected once per run shortly before the hard stop
+// (window close or wall-clock timeout) so the agent can persist artifacts,
+// update docs, commit, and leave remote jobs resumable instead of being
+// SIGKILLed mid-work. Enabled by default for windowed/timed tasks.
+export const WrapUpConfig = z.object({
+  enabled: z.boolean().default(true),
+  minutes: z.number().int().positive().default(30),
+  // Grace period between SIGTERM and SIGKILL at the hard stop (seconds).
+  // Configurable per task so a worker that must commit/flush can drain longer.
+  grace_seconds: z.number().int().positive().default(15),
+  prompt: z.string().optional(),
 });
 
-export const SixDimConfig = z.object({
+export const TaskState = z.enum(["idle", "running", "paused", "completed", "failed"]);
+
+export const RegimeConfig = z.object({
   T: z.object({ cron: z.string() }),
   G: GuardConfig,
   B: BudgetConfig,
   F: FallbackConfig,
   J: GoalConfig,
-  S: SpawnConfig,
 });
 
 export const TaskFrontmatter = z.object({
@@ -89,7 +95,13 @@ export const TaskFrontmatter = z.object({
   models: z.array(z.string()).min(1).optional(),
   fallback: ModelFallbackConfig.partial().optional(),
   goal: GoalConfig.partial().optional(),
-  spawn: SpawnConfig.partial().optional(),
+  // Graceful wrap-up before the hard stop. `wrap_up_minutes` /
+  // `wrap_up_grace_seconds` / `wrap_up_prompt` are accepted as flat aliases for
+  // the nested object.
+  wrap_up: WrapUpConfig.partial().optional(),
+  wrap_up_minutes: z.number().int().positive().optional(),
+  wrap_up_grace_seconds: z.number().int().positive().optional(),
+  wrap_up_prompt: z.string().optional(),
   enabled: z.boolean().default(true),
   timeout: z.string().optional(),
   permission: z.any().optional(),
@@ -103,8 +115,7 @@ export type GuardConfig = z.infer<typeof GuardConfig>;
 export type BudgetConfig = z.infer<typeof BudgetConfig>;
 export type FallbackConfig = z.infer<typeof FallbackConfig>;
 export type GoalConfig = z.infer<typeof GoalConfig>;
-export type SpawnConfig = z.infer<typeof SpawnConfig>;
-export type SixDimConfig = z.infer<typeof SixDimConfig>;
+export type WrapUpConfig = z.infer<typeof WrapUpConfig>;
+export type RegimeConfig = z.infer<typeof RegimeConfig>;
 export type TaskFrontmatter = z.infer<typeof TaskFrontmatter>;
-export type SpawnRole = z.infer<typeof SpawnRole>;
 export type TaskState = z.infer<typeof TaskState>;

@@ -1,14 +1,14 @@
 # opencode-task
 
-Autonomous scheduled task runner for OpenCode 2 — a fork of `jdormit/opencode-tasks` with a 6-dimensional regime (`T, G, B, F, J, S`).
+Autonomous scheduled task runner for OpenCode 2 — a fork of `jdormit/opencode-tasks` with a 5-dimensional regime (`T, G, B, F, J`).
 
 ## Why this fork
 
-The upstream `opencode-tasks` is a rigid cron runner (single `model`, single `schedule`, hidden 24h catch-up, SIGKILL reaper, static `/loop` prompt repetition). This fork keeps the scheduler reliable, purges `/loop` completely in favor of OpenCode's native dynamic `/goal`, defaults task execution to `Agent`, and adds a declarative 6-dimensional regime.
+The upstream `opencode-tasks` is a rigid cron runner (single `model`, single `schedule`, hidden 24h catch-up, SIGKILL reaper, static `/loop` prompt repetition). This fork keeps the scheduler reliable, purges `/loop` completely in favor of OpenCode's native dynamic `/goal`, defaults task execution to `Agent`, and adds a declarative 5-dimensional regime.
 
-## The 6-dimensional regime (T, G, B, F, J, S)
+## The 5-dimensional regime (T, G, B, F, J)
 
-Any operating regime is expressed as one point in six orthogonal dimensions:
+Any operating regime is expressed as one point in five orthogonal dimensions:
 
 | Dim | Name | Meaning | Example |
 |---|---|---|---|
@@ -16,8 +16,7 @@ Any operating regime is expressed as one point in six orthogonal dimensions:
 | **G** | Guard | predicate that must be true at trigger (windows come from `schedule`) | `allowed_windows`, `expression` |
 | **B** | Budget | max wall-clock duration (`on_close: stop` ⇒ `until_guard_closes`) | `until_guard_closes`, `fixed_minutes`, `unlimited` |
 | **F** | Fallback | 3 constants reusing the top-level `models` chain | see below |
-| **J** | Judge | native OpenCode `/goal` injected once at launch | objective & evaluator |
-| **S** | Spawn | orchestrator + idle children | task spawning |
+| **J** | Judge | native OpenCode `/goal` injected once at launch | `objective` (only field consumed; `target_score` is accepted metadata) |
 
 One task definition replaces N rigid ones: a weeknight/weekend split becomes a single task with multiple windows.
 
@@ -59,6 +58,37 @@ The 60-second timer no longer re-injects the full task brief on every tick:
 - **Idempotency:** a continuous window task launches at most once per window generation; a completed run means "done for this window". A live native `/goal` for the same objective in the mapped session also holds all launches — the judge already owns continuity.
 - **Bounded recovery:** a crashed worker (or dead PID after a server restart) is eligible for a resume launch only after a 5-minute cooldown, capped at 3 resume launches per window (`task_guard_state` in `tasks.db`). After that the circuit opens until the window closes or a new cron interval begins. Server-restart-paused goals are resumed separately by the `opencode-hooks` `goal-resume` module.
 - **No full brief on recovery:** resume runs send a short continuation nudge (`RESUME_PROMPT`) instead of the multi-KB task prompt, and re-arm `/goal` only when none is active. Manual `run <name> --force` still sends the full brief intentionally.
+
+## Graceful wrap-up and graceful stop
+
+A hard stop at window close used to be an instant SIGKILL — in-flight writes, checkpoints and `git commit`s were lost. Shutdown is now two-stage.
+
+**Wrap-up prompt (one-shot).** Tasks that know their hard stop (windowed `schedule`, or any task with an explicit `timeout` / `fixed_minutes` budget) get a wrap-up prompt injected through the OpenCode API (`POST /api/session/<sid>/prompt`) as soon as the remaining time before the stop is `≤ wrap_up.minutes`:
+
+```yaml
+wrap_up:                 # default: enabled for windowed/timed tasks, 30 minutes
+  enabled: true
+  minutes: 30
+  grace_seconds: 15      # SIGTERM -> SIGKILL grace at the hard stop (configurable)
+  prompt: |              # optional; a task-agnostic consolidation prompt is used otherwise
+    WRAP-UP PHASE — consolidate artifacts, update state/ledger docs, commit, park remote jobs resumably.
+```
+
+Flat aliases `wrap_up_minutes` / `wrap_up_grace_seconds` / `wrap_up_prompt` are accepted; nested fields win. Cron tasks *without* a declared `timeout` leave wrap-up off unless they opt in. The injection is stamped in `task_runs.wrap_up_sent_at`, so it fires **at most once per run** (a failed delivery is retried on the next 60s tick).
+
+**Graceful stop.** At `on_close: stop` (window close) and on timeout reaping, the scheduler now:
+
+1. pauses the native `/goal` in the session (the judge stops steering),
+2. **aborts the session** (`POST /api/session/<sid>/abort`, falling back to
+   `/interrupt` on OpenCode builds that only expose the interrupt route) so the
+   in-flight turn and the background shells it spawned through `opencode-pty`
+   are torn down too — a `SIGTERM` on the `opencode run` PID kills the CLI but
+   leaves the server-owned session alive,
+3. sends `SIGTERM` to the worker process tree (deepest children first),
+4. waits `wrap_up.grace_seconds` (**default 15s**; flat alias `wrap_up_grace_seconds`),
+5. sends `SIGKILL` only if the worker is still alive.
+
+The run row records which path was taken (`SIGTERM (exited within …ms grace)` vs `SIGTERM + …ms grace + SIGKILL`) plus whether the session was aborted. `opencode-task pause` / `cancel` use the same graceful sequence with the task's own `grace_seconds` (`pause --no-kill` leaves the session untouched), and the scheduler never signals its own PID. Abort is best-effort: a failed abort call never blocks the stop.
 
 ## Fallback with 3 constants
 

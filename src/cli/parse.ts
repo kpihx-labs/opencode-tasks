@@ -3,6 +3,7 @@ import { basename } from "node:path";
 import matter from "gray-matter";
 import {
   normalizeSchedule,
+  normalizeWrapUp,
   scheduleBudget,
   scheduleGuard,
   scheduleTrigger,
@@ -52,7 +53,7 @@ export function parseTaskFile(filePath: string, defaultAgent = DEFAULT_TASK_AGEN
     schedule,
     scheduleText: schedule.display,
     when: schedule.cron, // display/back-compat; null for continuous window tasks
-    // 6-dimension regime (T, G, B, F, J, S) — /loop purged
+    // 5-dimension regime (T, G, B, F, J) — /loop purged
     T: scheduleTrigger(schedule),
     G: scheduleGuard(schedule, fm),
     B: scheduleBudget(schedule, fm),
@@ -61,7 +62,8 @@ export function parseTaskFile(filePath: string, defaultAgent = DEFAULT_TASK_AGEN
       models: fallbackModels,
     },
     J: fm.goal ?? { enabled: false },
-    S: fm.spawn ?? { role: "worker", children: [], activation: "manual" },
+    // Graceful wrap-up: default on for windowed/timed tasks, 30 minutes.
+    wrapUp: normalizeWrapUp(fm, schedule),
   };
 }
 
@@ -104,6 +106,45 @@ function validateFrontmatter(data: any, _fileName: string): string[] {
   }
   if (data.enabled !== undefined && typeof data.enabled !== "boolean") {
     errors.push("Invalid 'enabled' field (must be a boolean)");
+  }
+  if (data.wrap_up !== undefined) {
+    if (typeof data.wrap_up !== "object" || Array.isArray(data.wrap_up) || data.wrap_up === null) {
+      errors.push("Invalid 'wrap_up' field (expected an object with enabled/minutes/prompt)");
+    } else {
+      if (data.wrap_up.enabled !== undefined && typeof data.wrap_up.enabled !== "boolean") {
+        errors.push("Invalid 'wrap_up.enabled' (must be a boolean)");
+      }
+      if (
+        data.wrap_up.minutes !== undefined &&
+        (!Number.isInteger(data.wrap_up.minutes) || data.wrap_up.minutes <= 0)
+      ) {
+        errors.push("Invalid 'wrap_up.minutes' (must be a positive integer)");
+      }
+      if (
+        data.wrap_up.grace_seconds !== undefined &&
+        (!Number.isInteger(data.wrap_up.grace_seconds) || data.wrap_up.grace_seconds <= 0)
+      ) {
+        errors.push("Invalid 'wrap_up.grace_seconds' (must be a positive integer)");
+      }
+      if (data.wrap_up.prompt !== undefined && typeof data.wrap_up.prompt !== "string") {
+        errors.push("Invalid 'wrap_up.prompt' (must be a string)");
+      }
+    }
+  }
+  if (
+    data.wrap_up_minutes !== undefined &&
+    (!Number.isInteger(data.wrap_up_minutes) || data.wrap_up_minutes <= 0)
+  ) {
+    errors.push("Invalid 'wrap_up_minutes' (must be a positive integer)");
+  }
+  if (
+    data.wrap_up_grace_seconds !== undefined &&
+    (!Number.isInteger(data.wrap_up_grace_seconds) || data.wrap_up_grace_seconds <= 0)
+  ) {
+    errors.push("Invalid 'wrap_up_grace_seconds' (must be a positive integer)");
+  }
+  if (data.wrap_up_prompt !== undefined && typeof data.wrap_up_prompt !== "string") {
+    errors.push("Invalid 'wrap_up_prompt' (must be a string)");
   }
   return errors;
 }

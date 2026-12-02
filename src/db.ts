@@ -22,6 +22,8 @@ export interface TaskRunRecord {
   pid: number | null;
   /** "full" injects the task brief; "resume" sends only a short continuation nudge. */
   prompt_mode: "full" | "resume" | string | null;
+  /** Set once the graceful wrap-up prompt has been injected for this run. */
+  wrap_up_sent_at: string | null;
 }
 
 export interface GuardStateRecord {
@@ -69,7 +71,9 @@ export class TaskDatabase {
         status TEXT NOT NULL DEFAULT 'running',
         session_id TEXT,
         error TEXT,
-        pid INTEGER
+        pid INTEGER,
+        prompt_mode TEXT NOT NULL DEFAULT 'full',
+        wrap_up_sent_at TEXT
       );
 
       CREATE TABLE IF NOT EXISTS session_map (
@@ -108,6 +112,10 @@ export class TaskDatabase {
     const cols = this.db.prepare("PRAGMA table_info(task_runs)").all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === "prompt_mode")) {
       this.db.exec("ALTER TABLE task_runs ADD COLUMN prompt_mode TEXT NOT NULL DEFAULT 'full'");
+    }
+    // Additive migration: graceful wrap-up bookkeeping (once per run).
+    if (!cols.some((c) => c.name === "wrap_up_sent_at")) {
+      this.db.exec("ALTER TABLE task_runs ADD COLUMN wrap_up_sent_at TEXT");
     }
   }
 
@@ -242,6 +250,18 @@ export class TaskDatabase {
 
   setTaskRunSessionId(runId: string, sessionId: string): void {
     this.db.prepare("UPDATE task_runs SET session_id = ? WHERE id = ?").run(sessionId, runId);
+  }
+
+  /**
+   * Record the one-time wrap-up injection for this run. The column doubles as
+   * the idempotency flag: a run is wrapped up at most once per window/timeout.
+   */
+  markWrapUpSent(runId: string, at = new Date().toISOString()): void {
+    this.db.prepare("UPDATE task_runs SET wrap_up_sent_at = ? WHERE id = ?").run(at, runId);
+  }
+
+  clearWrapUpSent(runId: string): void {
+    this.db.prepare("UPDATE task_runs SET wrap_up_sent_at = NULL WHERE id = ?").run(runId);
   }
 
   completeTaskRun(runId: string, status: "completed" | "failed", error?: string, completedAt?: string): void {

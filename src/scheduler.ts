@@ -231,13 +231,137 @@ export function getOpenWindowStart(now: Date, windows: ScheduleWindow[], timeZon
 }
 
 /**
- * 6-Dimensional Regime Evaluator (T, G, B, F, J, S)
+ * Forward-looking counterpart of `getOpenWindowStart`: how long until the
+ * window containing `now` closes. Returns 0 when already closed and null when
+ * there is no window at all. Minute-granular and capped at one week.
+ */
+export function timeUntilWindowClose(now: Date, windows: ScheduleWindow[], timeZone?: string): number | null {
+  if (!windows.length) return null;
+  if (!isWithinWindows(now, windows, timeZone)) return 0;
+  let cursor = new Date(now);
+  cursor.setUTCSeconds(0, 0);
+  for (let i = 1; i <= 7 * 24 * 60; i++) {
+    const next = new Date(cursor.getTime() + i * 60_000);
+    if (!isWithinWindows(next, windows, timeZone)) return i * 60_000;
+  }
+  return 7 * 24 * 60 * 60_000;
+}
+
+// ---------------------------------------------------------------------------
+// Graceful wrap-up (before the hard stop)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_WRAP_UP_MINUTES = 30;
+
+/** Grace between SIGTERM and SIGKILL at the hard stop (seconds). */
+export const DEFAULT_GRACE_SECONDS = 15;
+
+/** Convert a configured `wrap_up.grace_seconds` into a stop grace in ms. */
+export function graceSecondsToMs(seconds?: number | null): number {
+  const n = typeof seconds === "number" && Number.isFinite(seconds) ? Math.floor(seconds) : 0;
+  return (n > 0 ? n : DEFAULT_GRACE_SECONDS) * 1000;
+}
+
+/**
+ * Task-agnostic default: never start new work, consolidate what exists, leave
+ * the world resumable. Tasks override it with their own project-specific
+ * `wrap_up.prompt` (e.g. rsync remote artifacts, update docs, git commit).
+ */
+export const DEFAULT_WRAP_UP_PROMPT =
+  "WRAP-UP PHASE — the scheduled window / timeout closes in a few minutes and this run will be stopped automatically. " +
+  "Do NOT start new experiments or long-running work. Switch to consolidation: " +
+  "(1) persist every useful artifact (checkpoints, predictions/OOF, logs, configs, notebooks) to durable storage outside volatile scratch; " +
+  "(2) update the project's state and ledger documentation with exact results, parameters and paths; " +
+  "(3) stage and commit your work with `git add` + `git commit`; " +
+  "(4) stop or cleanly park remote jobs so they are resumable — record how to resume them and leave no orphan processes holding GPU memory; " +
+  "(5) finish with a short factual summary of what was achieved and what comes next.";
+
+export interface NormalizedWrapUp {
+  enabled: boolean;
+  minutes: number;
+  /** Seconds between SIGTERM and SIGKILL at the hard stop. */
+  graceSeconds: number;
+  prompt: string;
+  /** True when the task file explicitly set `enabled` (audit/debug aid). */
+  explicit: boolean;
+}
+
+/**
+ * Window/budget-bounded tasks and tasks with an explicit wall-clock `timeout`
+ * always know their hard stop, so wrap-up is on by default. Plain cron tasks
+ * without a declared timeout opt in explicitly via `wrap_up.enabled: true`.
+ */
+export function wrapUpAppliesTo(schedule: NormalizedSchedule, fm?: any): boolean {
+  if (schedule.kind === "window") return true;
+  if (typeof fm?.timeout === "string" && fm.timeout.trim()) return true;
+  return fm?.budget?.type === "fixed_minutes";
+}
+
+function positiveInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const n = Math.floor(value);
+  return n > 0 ? n : null;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/**
+ * Resolve `wrap_up: { enabled, minutes, grace_seconds, prompt }` with the flat
+ * aliases `wrap_up_minutes` / `wrap_up_grace_seconds` / `wrap_up_prompt`.
+ * Nested fields win over the aliases.
+ */
+export function normalizeWrapUp(fm: any, schedule?: NormalizedSchedule): NormalizedWrapUp {
+  const raw = fm?.wrap_up && typeof fm.wrap_up === "object" && !Array.isArray(fm.wrap_up) ? fm.wrap_up : {};
+  const minutes =
+    positiveInt(raw.minutes) ?? positiveInt(fm?.wrap_up_minutes) ?? DEFAULT_WRAP_UP_MINUTES;
+  const graceSeconds =
+    positiveInt(raw.grace_seconds) ??
+    positiveInt(raw.graceSeconds) ??
+    positiveInt(fm?.wrap_up_grace_seconds) ??
+    DEFAULT_GRACE_SECONDS;
+  const prompt =
+    nonEmptyString(raw.prompt) ?? nonEmptyString(fm?.wrap_up_prompt) ?? DEFAULT_WRAP_UP_PROMPT;
+  const explicit = typeof raw.enabled === "boolean";
+  const enabled = explicit ? (raw.enabled as boolean) : wrapUpAppliesTo(schedule ?? normalizeSchedule(fm), fm);
+  return { enabled, minutes, graceSeconds, prompt, explicit };
+}
+
+/**
+ * Milliseconds left before the run's hard stop: the sooner of the wall-clock
+ * timeout and the remaining window budget. `Infinity` means "no known stop".
+ */
+export function remainingBeforeHardStop(opts: {
+  now: Date;
+  startedAt: string;
+  timeoutMs: number;
+  budgetRemainingMs?: number;
+}): number {
+  const startedMs = new Date(opts.startedAt).getTime();
+  const timeoutRemaining = Number.isNaN(startedMs) ? Infinity : startedMs + opts.timeoutMs - opts.now.getTime();
+  const budgetRemaining = opts.budgetRemainingMs ?? Infinity;
+  return Math.min(timeoutRemaining, budgetRemaining);
+}
+
+/** Wrap-up fires once the remaining time drops inside the configured window. */
+export function isWrapUpDue(
+  remainingMs: number,
+  wrapUp: { enabled: boolean; minutes: number }
+): boolean {
+  if (!wrapUp.enabled) return false;
+  if (!Number.isFinite(remainingMs)) return false;
+  // Still positive: at <= 0 the on_close stop path owns the shutdown.
+  return remainingMs > 0 && remainingMs <= wrapUp.minutes * 60_000;
+}
+
+/**
+ * 5-Dimensional Regime Evaluator (T, G, B, F, J)
  * T (Trigger)  - cron instants, or continuous window mode
  * G (Guard)    - predicate that must be true at trigger (allowed windows live in `schedule`)
  * B (Budget)   - max wall-clock duration
  * F (Fallback) - 3 constants + model chain from top-level `models`
  * J (Judge)    - native OpenCode /goal objective
- * S (Spawn)    - children + idle tasks
  */
 export class RegimeEvaluator {
   private config: {
@@ -246,7 +370,6 @@ export class RegimeEvaluator {
     B: any;
     F: any;
     J: any;
-    S: any;
   };
 
   constructor(config: {
@@ -255,7 +378,6 @@ export class RegimeEvaluator {
     B: any;
     F: any;
     J: any;
-    S: any;
   }) {
     this.config = config;
   }
@@ -314,10 +436,6 @@ export class RegimeEvaluator {
     return this.config.J;
   }
 
-  getSpawnConfig(): any {
-    return this.config.S;
-  }
-
   getNextTrigger(after: Date = new Date()): Date {
     return getNextRunTime(this.config.T.cron, after);
   }
@@ -359,7 +477,6 @@ export function parseTaskFrontmatter(frontmatter: any): {
   B: any;
   F: any;
   J: any;
-  S: any;
 } {
   const schedule = normalizeSchedule(frontmatter);
   return {
@@ -369,6 +486,5 @@ export function parseTaskFrontmatter(frontmatter: any): {
     // `models` is the single source of truth; fallback holds only the 3 params.
     F: { ...(frontmatter.fallback ?? {}), models: frontmatter.models ?? [] },
     J: frontmatter.goal ?? { enabled: false },
-    S: frontmatter.spawn ?? { role: "worker", children: [], activation: "manual" },
   };
 }

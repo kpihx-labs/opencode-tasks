@@ -39,7 +39,7 @@ const ROOT_HELP: HelpSpec = {
     { name: "tick", desc: "Evaluate cron triggers and guards once and spawn due tasks" },
     { name: "pause, disable", desc: "Pause a task schedule without modifying its .md file" },
     { name: "resume, enable", desc: "Resume a paused task schedule (--new starts a fresh session)" },
-    { name: "cancel", desc: "Stop a task's live worker and pause its active /goal" },
+    { name: "cancel", desc: "Stop a task's live worker, abort its session and pause its active /goal" },
     { name: "runs, history", desc: "Show durable execution attempts from task_runs" },
     { name: "logs", desc: "Show recent OpenCode session messages for a task" },
     { name: "status", desc: "Show systemd timer status, OpenCode server health, and task counts" },
@@ -119,7 +119,7 @@ const SUB_HELPS: Record<string, HelpSpec> = {
     globalFlags: GLOBAL_FLAGS,
   },
   pause: {
-    description: "Pause a task schedule in SQLite (keeps git-tracked .md clean)",
+    description: "Pause a task schedule in SQLite and abort its live worker session (keeps git-tracked .md clean)",
     usage: "opencode-task pause <name> [flags]",
     args: [{ name: "name", type: "string", desc: "Task name" }],
     flags: [{ flag: "--no-kill", desc: "Keep any currently running worker alive" }],
@@ -136,7 +136,7 @@ const SUB_HELPS: Record<string, HelpSpec> = {
     globalFlags: GLOBAL_FLAGS,
   },
   cancel: {
-    description: "Stop a task's live running worker and pause its active /goal",
+    description: "Stop a task's live running worker, abort its OpenCode session (kills background shells) and pause its active /goal",
     usage: "opencode-task cancel <name> [flags]",
     args: [{ name: "name", type: "string", desc: "Task name" }],
     flags: [{ flag: "--pause", desc: "Also pause the task schedule" }],

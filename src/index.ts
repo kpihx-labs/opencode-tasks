@@ -22,12 +22,10 @@ export type {
   ScheduleConfig,
   WindowScheduleConfig,
   ScheduleWindow,
-  SixDimConfig,
+  RegimeConfig,
   GuardConfig,
   BudgetConfig,
   FallbackConfig,
   GoalConfig,
-  SpawnConfig,
   TaskState,
-  SpawnRole,
 } from "./types.js";

@@ -122,6 +122,7 @@ describe("task assets", () => {
     expect(task.G.allowed_windows).toHaveLength(3);
     expect(task.F.models).toEqual(raw.data.models);
     expect(task.F.response_wait_sec).toBe(45);
+    expect(task.wrapUp.graceSeconds).toBe(15);
   });
 
   test("qwen-06b-research-continuation.md is a periodic cron task", () => {

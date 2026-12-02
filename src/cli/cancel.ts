@@ -1,36 +1,54 @@
 import { resolve } from "node:path";
-import { homedir } from "node:os";
 import { TaskDatabase } from "../db.js";
 import { RegimeEvaluator } from "../scheduler.js";
 import { readAllTasks } from "./read.js";
 import { execTask } from "./exec.js";
-import { killWorkerProcessTree } from "./tick.js";
+import { abortSession, sendGoalCommand } from "./opencode-api.js";
+import { graceSecondsToMs, gracefulStopProcessTree, type StopOutcome } from "./stop.js";
 
 const CLI_ENTRY_PATH = resolve(import.meta.dirname, "..", "dist", "cli.js");
 
-function getOpenCodeArgsPrefix(): string[] {
-  const server = process.env.OPENCODE_SERVER_URL;
-  return server ? ["--server", server] : [];
+/**
+ * Stop-path side effects, injectable so tests never talk to a live server or
+ * signal a real process tree.
+ */
+export interface StopHooks {
+  /** Native /goal control (`pause` before a stop, `resume` after). */
+  goalCommand?: (sessionId: string, text: "pause" | "resume") => boolean;
+  /** Session abort: tears down the in-flight turn and its background shells. */
+  abortSession?: (sessionId: string) => boolean;
+  /** SIGTERM -> grace -> SIGKILL on the worker tree. */
+  gracefulStop?: (pid: number, graceMs: number) => Promise<StopOutcome>;
 }
 
-function sendGoalCommand(sessionId: string, text: "pause" | "resume"): boolean {
-  try {
-    const bin = process.env.OPENCODE_BIN ?? resolve(homedir(), ".opencode", "bin", "opencode");
-    const payload = JSON.stringify({ name: "goal", text });
-    require("node:child_process").execFileSync(
-      bin,
-      [...getOpenCodeArgsPrefix(), "api", "POST", `/api/session/${sessionId}/command`, "--data", payload],
-      { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"] }
-    );
-    return true;
-  } catch {
-    return false;
+function resolveStopHooks(opts: StopHooks): Required<StopHooks> {
+  return {
+    goalCommand: opts.goalCommand ?? sendGoalCommand,
+    abortSession: opts.abortSession ?? abortSession,
+    gracefulStop:
+      opts.gracefulStop ??
+      ((pid: number, graceMs: number) => gracefulStopProcessTree(pid, { graceMs })),
+  };
+}
+
+/** Human-readable description of a graceful stop outcome for CLI details. */
+function describeStop(pid: number | null, outcome: StopOutcome, graceMs: number): string {
+  switch (outcome) {
+    case "killed":
+      return `SIGKILLed PID ${pid} (still alive after ${graceMs}ms grace)`;
+    case "terminated":
+      return `SIGTERMed PID ${pid} (exited within ${graceMs}ms grace)`;
+    case "already-dead":
+      return `PID ${pid} already gone`;
+    default:
+      return pid ? `no signal sent to PID ${pid}` : "no worker PID";
   }
 }
 
 export async function pauseTask(
   taskName: string,
-  opts: { kill?: boolean; reason?: string } = {}
+  // `graceMs` overrides the task's `wrap_up.grace_seconds` for SIGTERM -> SIGKILL.
+  opts: { kill?: boolean; reason?: string; graceMs?: number } & StopHooks = {}
 ): Promise<{ ok: boolean; message: string; details: string[] }> {
   const { tasks } = readAllTasks();
   const task = tasks.find((t) => t.name === taskName);
@@ -38,23 +56,31 @@ export async function pauseTask(
     return { ok: false, message: `Task "${taskName}" not found`, details: [] };
   }
 
+  const hooks = resolveStopHooks(opts);
   const db = new TaskDatabase();
   try {
     db.setTaskState(taskName, "paused", opts.reason ?? "Paused via CLI");
     const details: string[] = [];
 
     if (opts.kill !== false) {
+      // Default grace comes from the task's `wrap_up.grace_seconds` (15s).
+      const graceMs = opts.graceMs ?? graceSecondsToMs(task.wrapUp?.graceSeconds);
+      // Pause the native /goal FIRST so the judge cannot steer new work while
+      // the worker drains, then ask the worker tree to stop gracefully.
+      const sid = db.getTaskSessionId(taskName);
+      if (sid && hooks.goalCommand(sid, "pause")) {
+        details.push(`paused /goal in ${sid}`);
+      }
+      // Abort the live session too: SIGTERM only kills the `opencode run` CLI,
+      // while the server keeps the session (and its background shells) alive.
+      if (sid && hooks.abortSession(sid)) {
+        details.push(`aborted session ${sid}`);
+      }
       const running = db.getRunningRunsForTask(taskName);
       for (const run of running) {
-        if (run.pid) {
-          killWorkerProcessTree(run.pid);
-          details.push(`killed PID ${run.pid}`);
-        }
+        const outcome = run.pid ? await hooks.gracefulStop(run.pid, graceMs) : "skipped";
+        details.push(describeStop(run.pid, outcome, graceMs));
         db.completeTaskRun(run.id, "failed", opts.reason ?? "Paused by user");
-      }
-      const sid = db.getTaskSessionId(taskName);
-      if (sid && sendGoalCommand(sid, "pause")) {
-        details.push(`paused /goal in ${sid}`);
       }
     }
 
@@ -104,7 +130,8 @@ export async function resumeTask(
 
 export async function cancelTaskRunByName(
   taskName: string,
-  opts: { pause?: boolean } = {}
+  // `graceMs` overrides the task's `wrap_up.grace_seconds` for SIGTERM -> SIGKILL.
+  opts: { pause?: boolean; graceMs?: number } & StopHooks = {}
 ): Promise<{ ok: boolean; message: string }> {
   const { tasks } = readAllTasks();
   const task = tasks.find((t) => t.name === taskName);
@@ -112,19 +139,26 @@ export async function cancelTaskRunByName(
     return { ok: false, message: `Task "${taskName}" not found` };
   }
 
+  const hooks = resolveStopHooks(opts);
   const db = new TaskDatabase();
   try {
     const details: string[] = [];
-    for (const run of db.getRunningRunsForTask(taskName)) {
-      if (run.pid) {
-        killWorkerProcessTree(run.pid);
-        details.push(`killed PID ${run.pid}`);
-      }
-      db.completeTaskRun(run.id, "failed", "Cancelled by user");
-    }
+    // Default grace comes from the task's `wrap_up.grace_seconds` (15s).
+    const graceMs = opts.graceMs ?? graceSecondsToMs(task.wrapUp?.graceSeconds);
     const sid = db.getTaskSessionId(taskName);
-    if (sid && sendGoalCommand(sid, "pause")) {
+    // Pause the goal before stopping the worker: graceful drain, no new turns.
+    if (sid && hooks.goalCommand(sid, "pause")) {
       details.push(`paused /goal in ${sid}`);
+    }
+    // Abort the session as well — SIGTERM on the CLI PID leaves the session's
+    // background shells (opencode-pty) running on the server.
+    if (sid && hooks.abortSession(sid)) {
+      details.push(`aborted session ${sid}`);
+    }
+    for (const run of db.getRunningRunsForTask(taskName)) {
+      const outcome = run.pid ? await hooks.gracefulStop(run.pid, graceMs) : "skipped";
+      details.push(describeStop(run.pid, outcome, graceMs));
+      db.completeTaskRun(run.id, "failed", "Cancelled by user");
     }
     if (opts.pause) {
       db.setTaskState(taskName, "paused", "Cancelled and paused via CLI");
@@ -168,7 +202,6 @@ export async function runTaskNow(
         B: task.B,
         F: task.F,
         J: task.J,
-        S: task.S,
       });
       if (!regime.evaluateGuard()) {
         return {

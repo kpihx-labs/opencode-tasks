@@ -34,7 +34,7 @@ export function listTasksData(options: { state?: string; limit?: number } = {}) 
       const running = db.hasRunningTask(t.name);
       const lastRun = db.getLastTaskRun(t.name);
       const mapping = t.session_name ? db.getSessionMapping(t.session_name) : null;
-      const regime = new RegimeEvaluator({ T: t.T, G: t.G, B: t.B, F: t.F, J: t.J, S: t.S });
+      const regime = new RegimeEvaluator({ T: t.T, G: t.G, B: t.B, F: t.F, J: t.J });
       const guardOpen = regime.evaluateGuard();
       let nextTrigger: string | null = null;
       if (t.when) {
@@ -137,7 +137,7 @@ export function formatTaskShow(taskName: string, format = "text"): string {
     const runs = db.getRecentTaskRuns(5, taskName);
     const mapping = task.session_name ? db.getSessionMapping(task.session_name) : null;
     const goalState = readNativeGoalState(mapping?.session_id);
-    const regime = new RegimeEvaluator({ T: task.T, G: task.G, B: task.B, F: task.F, J: task.J, S: task.S });
+    const regime = new RegimeEvaluator({ T: task.T, G: task.G, B: task.B, F: task.F, J: task.J });
     const guardOpen = regime.evaluateGuard();
     let nextTrigger: string | null = null;
     if (task.when) {
@@ -172,9 +172,9 @@ export function formatTaskShow(taskName: string, format = "text"): string {
             B: task.B,
             F: task.F,
             J: task.J,
-            S: task.S,
           },
           permission: task.permission ?? [],
+          wrapUp: task.wrapUp ?? null,
           nextTrigger,
           recentRuns: runs,
         },
@@ -201,7 +201,12 @@ export function formatTaskShow(taskName: string, format = "text"): string {
       ...(goalState
         ? [kv("Goal Runtime", `${formatStateBadge(goalState.status)}  rounds=${goalState.rounds ?? 0}/${goalState.maxRounds ?? 50}${goalState.reason ? ` — ${goalState.reason}` : ""}`)]
         : []),
-      kv("S Spawn", JSON.stringify(task.S)),
+      kv(
+        "Wrap-up",
+        task.wrapUp?.enabled
+          ? `${task.wrapUp.minutes}m before hard stop, ${task.wrapUp.graceSeconds ?? 15}s grace${task.wrapUp.explicit ? "" : ui.dim(" (default)")}`
+          : ui.dim("disabled")
+      ),
       kv("Permissions", task.permission?.length ? `${task.permission.length} rule(s)` : ui.dim("inherit defaults")),
     ];
 

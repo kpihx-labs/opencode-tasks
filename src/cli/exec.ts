@@ -29,7 +29,6 @@ export async function execTask(runId: string, isOneoff: boolean): Promise<void> 
         B: { type: "until_guard_closes" },
         F: { models: task.model ? [task.model] : [] },
         J: { enabled: false },
-        S: { role: "worker", children: [], activation: "manual" },
       };
     } else {
       const run = db.getRunningTaskRuns().find((r) => r.id === runId);

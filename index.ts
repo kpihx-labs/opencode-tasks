@@ -1,7 +1,7 @@
 /**
  * OpenCode 2 plugin entry point — Scheduled Tasks (opencode-task).
  *
- * 6-dimensional regime: T(trigger), G(guard), B(budget), F(fallback), J(goal), S(spawn).
+ * 5-dimensional regime: T(trigger), G(guard), B(budget), F(fallback), J(goal).
  * /loop is purged: continuity uses OpenCode's native dynamic /goal judge.
  */
 import { appendFileSync } from "node:fs";
@@ -98,6 +98,12 @@ export {
   isScheduleDue,
   isWithinWindows,
   normalizeSchedule,
+  normalizeWrapUp,
+  DEFAULT_WRAP_UP_MINUTES,
+  DEFAULT_WRAP_UP_PROMPT,
+  isWrapUpDue,
+  remainingBeforeHardStop,
+  timeUntilWindowClose,
   scheduleBudget,
   scheduleGuard,
   scheduleTrigger,

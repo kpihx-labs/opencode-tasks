@@ -2,7 +2,7 @@
   "name": "opencode-task",
   "version": "2.0.0",
   "type": "module",
-  "description": "Scheduled task runner for OpenCode 2 — 6-dimensional regime (T,G,B,F,J,S) with native /goal continuity, model fallback, and task spawning",
+  "description": "Scheduled task runner for OpenCode 2 — 5-dimensional regime (T,G,B,F,J) with native /goal continuity and model fallback",
   "exports": {
     ".": "./index.ts",
     "./cli": "./src/cli.ts"

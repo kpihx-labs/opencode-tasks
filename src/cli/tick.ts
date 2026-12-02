@@ -3,10 +3,18 @@ import { TaskDatabase } from "../db.js";
 import {
   getOpenWindowStart,
   getPreviousRunTime,
+  isWrapUpDue,
+  remainingBeforeHardStop,
   RegimeEvaluator,
 } from "../scheduler.js";
 import { readNativeGoalState } from "./list.js";
 import { decideLaunch, type PromptMode } from "./launch-guard.js";
+import { abortSession, sendGoalCommand, sendSessionPrompt } from "./opencode-api.js";
+import {
+  graceSecondsToMs,
+  gracefulStopProcessTree,
+  type StopOutcome,
+} from "./stop.js";
 import { readAllTasks } from "./read.js";
 
 // dist/cli.js is the compiled CLI binary entrypoint
@@ -19,6 +27,16 @@ export interface TickOptions {
   spawnWorker?: (cliPath: string, runId: string, isOneoff: boolean, mode: PromptMode) => number;
   cooldownMs?: number;
   maxRecoveries?: number;
+  /** Overrides `wrap_up.grace_seconds` for SIGTERM -> SIGKILL (default 15s). */
+  gracefulStopMs?: number;
+  /** Injectable graceful stop (tests never signal real processes). */
+  gracefulStop?: (pid: number, graceMs: number) => Promise<StopOutcome>;
+  /** Injectable wrap-up prompt delivery (defaults to the OpenCode API). */
+  sendWrapUp?: (sessionId: string, prompt: string) => boolean;
+  /** Injectable /goal pause (defaults to the OpenCode API). */
+  pauseGoal?: (sessionId: string) => boolean;
+  /** Injectable session abort — kills the in-flight turn and its shells. */
+  abortSession?: (sessionId: string) => boolean;
 }
 
 export async function runTick(opts: TickOptions = {}): Promise<void> {
@@ -32,8 +50,9 @@ export async function runTick(opts: TickOptions = {}): Promise<void> {
     const { tasks, errors } = readAllTasks();
     for (const { file, error } of errors) log(`Error parsing task file "${file}": ${error}`, "error");
 
-    reapWorkers(db, tasks, now);
-    enforceOnClose(db, tasks, now);
+    await reapWorkers(db, tasks, now, opts);
+    sendWrapUps(db, tasks, now, opts);
+    await enforceOnClose(db, tasks, now, opts);
 
     for (const task of tasks) {
       if (!task.enabled) continue;
@@ -44,7 +63,6 @@ export async function runTick(opts: TickOptions = {}): Promise<void> {
         B: task.B,
         F: task.F,
         J: task.J,
-        S: task.S,
       });
       const guardOpen = regime.evaluateGuard(now);
       if (!guardOpen) {
@@ -147,15 +165,23 @@ function hasBlockingGoal(db: TaskDatabase, task: any): boolean {
   return !objective || goal.objective === objective;
 }
 
-function reapWorkers(db: TaskDatabase, tasks: any[], now: Date): void {
+function resolveRunSessionId(db: TaskDatabase, task: any, run: any): string | null {
+  return (
+    run.session_id ??
+    (task?.session_name ? db.getSessionMapping(task.session_name)?.session_id ?? null : null) ??
+    (task?.name ? db.getTaskSessionId(task.name) : null)
+  );
+}
+
+async function reapWorkers(db: TaskDatabase, tasks: any[], now: Date, opts: TickOptions): Promise<void> {
   for (const run of db.getRunningTaskRuns()) {
     if (!run.pid) continue;
-    const timeoutMs = tasks.find((t: any) => t.name === run.task_name)?.timeoutMs ?? 3600000;
+    const task = tasks.find((t: any) => t.name === run.task_name);
+    const timeoutMs = task?.timeoutMs ?? 3600000;
     if (hasTaskRunTimedOut(run.started_at, timeoutMs, now)) {
-      if (killWorkerProcessTree(run.pid)) {
-        db.completeTaskRun(run.id, "failed", `Task timed out after ${timeoutMs}ms`, now.toISOString());
-        log(`Terminated timed-out worker for "${run.task_name}" (PID ${run.pid})`, "error");
-      }
+      // Timeout reaping is graceful too: a wrap-up already fired minutes ago,
+      // so the worker gets SIGTERM + grace before anything is SIGKILLed.
+      await shutdownWorker(db, task, run, `Task timed out after ${timeoutMs}ms`, now, opts);
       continue;
     }
     if (!isProcessAlive(run.pid)) {
@@ -166,24 +192,109 @@ function reapWorkers(db: TaskDatabase, tasks: any[], now: Date): void {
 }
 
 /**
- * `schedule.on_close: stop` (continuous window tasks): stop a live worker as
- * soon as its window closes instead of letting it run until the wall-clock
- * timeout. Periodic tasks are unaffected.
+ * Graceful wrap-up: when a run is still active and the remaining time before
+ * its hard stop (window close or wall-clock timeout) falls inside
+ * `wrap_up.minutes`, inject the wrap-up prompt EXACTLY ONCE per run and stamp
+ * `task_runs.wrap_up_sent_at`. Enabled by default for windowed/timed tasks.
  */
-function enforceOnClose(db: TaskDatabase, tasks: any[], now: Date): void {
+function sendWrapUps(db: TaskDatabase, tasks: any[], now: Date, opts: TickOptions): void {
+  const send = opts.sendWrapUp ?? sendSessionPrompt;
+  for (const run of db.getRunningTaskRuns()) {
+    if (run.wrap_up_sent_at) continue;
+    const task = tasks.find((t: any) => t.name === run.task_name);
+    const wrapUp = task?.wrapUp;
+    if (!task || !wrapUp?.enabled) continue;
+
+    const regime = new RegimeEvaluator({
+      T: task.T, G: task.G, B: task.B, F: task.F, J: task.J,
+    });
+    // A closed window means enforceOnClose owns the shutdown this tick; never
+    // waste the one-shot wrap-up on a run that is already being stopped.
+    if (!regime.evaluateGuard(now)) continue;
+    const budgetRemainingMs = task.B?.type === "unlimited" ? Infinity : regime.getRemainingBudget(now);
+    const remainingMs = remainingBeforeHardStop({
+      now,
+      startedAt: run.started_at,
+      timeoutMs: task.timeoutMs ?? 3600000,
+      budgetRemainingMs,
+    });
+    if (!isWrapUpDue(remainingMs, wrapUp)) continue;
+
+    const sid = resolveRunSessionId(db, task, run);
+    if (!sid) {
+      log(`Wrap-up due for "${task.name}" but no OpenCode session is known yet — will retry next tick`);
+      continue;
+    }
+    if (!send(sid, wrapUp.prompt)) {
+      log(`Wrap-up injection FAILED for "${task.name}" in ${sid} — will retry next tick`, "error");
+      continue;
+    }
+    db.markWrapUpSent(run.id, now.toISOString());
+    const minutesLeft = Math.max(0, Math.round(remainingMs / 60_000));
+    log(
+      `Wrap-up prompt sent for "${task.name}" (${minutesLeft}m before hard stop, run ${run.id}, ${sid}) — one-shot`
+    );
+  }
+}
+
+/**
+ * `schedule.on_close: stop` (continuous window tasks): stop a live worker as
+ * soon as its window closes. Shutdown is graceful — pause /goal, SIGTERM,
+ * `wrap_up.grace_seconds` (default 15s) grace, SIGKILL only if the worker is
+ * still alive. Periodic tasks are unaffected.
+ */
+async function enforceOnClose(db: TaskDatabase, tasks: any[], now: Date, opts: TickOptions): Promise<void> {
   for (const run of db.getRunningTaskRuns()) {
     if (!run.pid) continue;
     const task = tasks.find((t: any) => t.name === run.task_name);
     if (!task?.T?.continuous || task.B?.type !== "until_guard_closes") continue;
     const regime = new RegimeEvaluator({
-      T: task.T, G: task.G, B: task.B, F: task.F, J: task.J, S: task.S,
+      T: task.T, G: task.G, B: task.B, F: task.F, J: task.J,
     });
     if (regime.evaluateGuard(now)) continue;
-    if (killWorkerProcessTree(run.pid)) {
-      db.completeTaskRun(run.id, "failed", "Guard window closed (schedule.on_close: stop)", now.toISOString());
-      log(`Stopped worker for "${run.task_name}": window closed (PID ${run.pid})`);
-    }
+    await shutdownWorker(db, task, run, "Guard window closed (schedule.on_close: stop)", now, opts);
   }
+}
+
+/**
+ * Shared graceful shutdown of one run: pause the native /goal first (so the
+ * judge stops steering the session), abort the live session (so OpenCode tears
+ * down the in-flight turn and the background shells SIGTERM cannot reach),
+ * SIGTERM the worker tree, wait the grace period, SIGKILL only if it is still
+ * alive, then record the terminal state.
+ */
+async function shutdownWorker(
+  db: TaskDatabase,
+  task: any,
+  run: any,
+  reason: string,
+  now: Date,
+  opts: TickOptions
+): Promise<void> {
+  const details: string[] = [];
+  const sid = resolveRunSessionId(db, task, run);
+  if (sid) {
+    const pause = opts.pauseGoal ?? ((id: string) => sendGoalCommand(id, "pause"));
+    if (pause(sid)) details.push(`paused /goal in ${sid}`);
+    // SIGTERM kills the `opencode run` CLI only; the server keeps owning the
+    // session and its opencode-pty shells survive. Abort it explicitly.
+    const abort = opts.abortSession ?? abortSession;
+    if (abort(sid)) details.push(`aborted session ${sid}`);
+  }
+
+  const graceMs = opts.gracefulStopMs ?? graceSecondsToMs(task?.wrapUp?.graceSeconds);
+  const stop = opts.gracefulStop ?? ((pid: number, grace: number) => gracefulStopProcessTree(pid, { graceMs: grace }));
+  const outcome: StopOutcome = run.pid ? await stop(run.pid, graceMs) : "skipped";
+  details.push(
+    outcome === "killed"
+      ? `SIGTERM + ${graceMs}ms grace + SIGKILL`
+      : outcome === "terminated"
+        ? `SIGTERM (exited within ${graceMs}ms grace)`
+        : `worker ${outcome}`
+  );
+
+  db.completeTaskRun(run.id, "failed", `${reason} [${details.join("; ")}]`, now.toISOString());
+  log(`Stopped worker for "${run.task_name}": ${reason} (PID ${run.pid}, ${details.join("; ")})`);
 }
 
 function hasTaskRunTimedOut(startedAt: string, timeoutMs: number, now = new Date()): boolean {
@@ -196,28 +307,8 @@ function isProcessAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-export function killWorkerProcessTree(pid: number): boolean {
-  try {
-    const pt = require("node:child_process").execFileSync("/bin/ps", ["-axo", "pid=,ppid="], { encoding: "utf8" });
-    const children = new Map<number, number[]>();
-    for (const line of pt.split("\n")) {
-      const m = line.trim().match(/^(\d+)\s+(\d+)$/);
-      if (!m) continue;
-      children.set(Number(m[2]), [...(children.get(Number(m[2])) ?? []), Number(m[1])]);
-    }
-    const visit = (p: number) => {
-      for (const c of children.get(p) ?? []) {
-        visit(c);
-        try { process.kill(c, "SIGKILL"); } catch {}
-      }
-    };
-    visit(pid);
-    process.kill(pid, "SIGKILL");
-  } catch {
-    return !isProcessAlive(pid);
-  }
-  return true;
-}
+// Back-compat re-export: cancel.ts used to import this from tick.ts.
+export { killWorkerProcessTree } from "./stop.js";
 
 function spawnWorker(cliPath: string, runId: string, isOneoff: boolean): number {
   const args = ["--exec-task", runId];
