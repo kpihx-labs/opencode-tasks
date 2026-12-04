@@ -4,7 +4,6 @@ import { TaskDatabase } from "../db.js";
 import { DEFAULT_TASK_AGENT } from "../types.js";
 import { RESUME_PROMPT, type PromptMode } from "./launch-guard.js";
 import { readNativeGoalState } from "./list.js";
-import { sendGoalCommand } from "./opencode-api.js";
 import { readAllTasks, readOpencodeTasksOptions } from "./read.js";
 
 export async function execTask(runId: string, isOneoff: boolean): Promise<void> {
@@ -134,17 +133,10 @@ async function executeWorker(config: any, db: TaskDatabase, runId: string, promp
             goalHandled = true;
             if (hasActiveNativeGoal(sid, goalObjective)) {
               console.log(`[${config.name}] native /goal already active in ${sid} — skipping duplicate launch injection`);
-            } else if (hasPausedNativeGoal(sid, goalObjective)) {
-              // A bounded recovery resumes the existing goal instead of
-              // re-injecting the whole objective (which resets its rounds).
-              if (sendGoalCommand(sid, "resume")) {
-                console.log(`[${config.name}] resumed paused /goal in ${sid}`);
-              } else {
-                console.error(`[${config.name}] FAILED to resume paused /goal in ${sid}`);
-              }
             } else {
-              // On a bounded recovery the goal may have been lost with the
-              // crashed server; re-arm it once, never on every tick.
+              // Relaunch means a NEW goal: re-inject the objective with /goal,
+              // even when a paused goal exists. /goal resume keeps a stale
+              // judge verdict and stops again almost immediately.
               setNativeGoal(sid, goalObjective, config.name);
             }
           }
@@ -175,12 +167,6 @@ function getOpenCodeBin(): string {
 function hasActiveNativeGoal(sessionId: string, objective: string): boolean {
   const goal = readNativeGoalState(sessionId);
   return !!goal && goal.status === "active" && (!objective || goal.objective === objective);
-}
-
-/** A paused goal for the same objective is resumed, never duplicated. */
-function hasPausedNativeGoal(sessionId: string, objective: string): boolean {
-  const goal = readNativeGoalState(sessionId);
-  return !!goal && goal.status === "paused" && (!objective || goal.objective === objective);
 }
 
 /**
