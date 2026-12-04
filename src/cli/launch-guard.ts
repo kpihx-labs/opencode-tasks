@@ -40,6 +40,8 @@ export interface LaunchGuardInput {
   activeRun: boolean;
   /** Native /goal is active in the task's mapped session for the same objective. */
   activeGoal: boolean;
+  /** Recoverable judge-pause reason (user/system pauses are filtered by tick.ts). */
+  pausedGoalReason?: string | null;
   lastRun: { status: string; started_at: string; completed_at: string | null } | null;
   windowKey: string | null;
   state: GuardStateSnapshot | null;
@@ -94,10 +96,11 @@ export function decideLaunch(input: LaunchGuardInput): LaunchDecision {
     return { launch: true, mode: "full", reason: "fresh", windowKey };
   }
 
-  // A launch already happened in this window. Completion (or a terminal goal)
-  // means "done for this window" — never re-inject the brief. Only a crashed
-  // run may be resumed, and only within a bounded, cooled-down budget.
-  if (!lastRun || lastRun.status !== "failed") return skip("window-complete", windowKey);
+  // A launch already happened in this window. Completion is terminal only when
+  // the native goal is not paused for a recoverable judge reason. A crashed run
+  // OR such a paused goal may be resumed within the bounded recovery budget.
+  const recoverable = lastRun?.status === "failed" || Boolean(input.pausedGoalReason);
+  if (!lastRun || !recoverable) return skip("window-complete", windowKey);
   if (recoveries >= maxRecoveries) return skip("circuit-open", windowKey);
 
   const endedAt = lastRun.completed_at ?? lastRun.started_at;

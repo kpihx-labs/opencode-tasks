@@ -131,6 +131,26 @@ describe("decideLaunch: bounded crash recovery", () => {
     );
     expect(d).toMatchObject({ launch: true, mode: "full", reason: "fresh" });
   });
+
+  test("a completed run with a recoverable judge-paused goal resumes after cooldown", () => {
+    const after = new Date(NOW.getTime() + DEFAULT_RELAUNCH_COOLDOWN_MS + 1000);
+    const completed = {
+      status: "completed",
+      started_at: NOW.toISOString(),
+      completed_at: NOW.toISOString(),
+    };
+    expect(
+      decideLaunch(
+        input({
+          now: after,
+          state: launched(),
+          lastRun: completed,
+          pausedGoalReason: "Goal not met: transient blocker",
+        })
+      )
+    ).toMatchObject({ launch: true, mode: "resume", reason: "recovery" });
+    expect(decideLaunch(input({ state: launched(), lastRun: completed })).reason).toBe("window-complete");
+  });
 });
 
 describe("getOpenWindowStart", () => {

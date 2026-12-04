@@ -82,7 +82,9 @@ export async function runTick(opts: TickOptions = {}): Promise<void> {
       // Periodic tasks use the last-run cron gate; a crashed periodic run is
       // still eligible for one bounded recovery inside the same bucket.
       const cronDue = regime.isDue(lastRun?.started_at, now);
-      const recoveryEligible = !continuous && lastRun?.status === "failed";
+      const pausedGoalReason = recoverableGoalPauseReason(db, task, lastRun);
+      const recoveryEligible =
+        !continuous && (lastRun?.status === "failed" || Boolean(pausedGoalReason));
       const due = cronDue || recoveryEligible;
 
       const decision = decideLaunch({
@@ -91,6 +93,7 @@ export async function runTick(opts: TickOptions = {}): Promise<void> {
         guardOpen,
         activeRun: db.hasRunningTask(task.name),
         activeGoal: hasBlockingGoal(db, task),
+        pausedGoalReason,
         lastRun,
         windowKey,
         state: db.getGuardState(task.name),
@@ -171,6 +174,26 @@ function resolveRunSessionId(db: TaskDatabase, task: any, run: any): string | nu
     (task?.session_name ? db.getSessionMapping(task.session_name)?.session_id ?? null : null) ??
     (task?.name ? db.getTaskSessionId(task.name) : null)
   );
+}
+
+/**
+ * Recoverable judge pauses (NOT user or system stops). `opencode.goal` pauses
+ * on every verdict other than continue/done/wait, including a "Goal not met:"
+ * reason caused by a transient external blocker. Those must re-open a bounded
+ * resume worker; explicit user/system pauses stay terminal.
+ */
+const RECOVERABLE_GOAL_PAUSE_RE =
+  /^(Goal not met:|Reached the limit of \d+ rounds$|Not making progress:|The goal reviewer gave no usable verdict$|The goal reviewer's request is too large for the model$|Nothing ran for \d+ minutes)/i;
+
+function recoverableGoalPauseReason(db: TaskDatabase, task: any, lastRun: any): string | null {
+  if (!task.J?.enabled) return null;
+  const sid = resolveRunSessionId(db, task, lastRun ?? {});
+  if (!sid) return null;
+  const goal = readNativeGoalState(sid);
+  if (!goal || goal.status !== "paused") return null;
+  if (typeof goal.objective === "string" && task.J?.objective && goal.objective !== task.J.objective) return null;
+  const reason = typeof goal.reason === "string" ? goal.reason : "";
+  return RECOVERABLE_GOAL_PAUSE_RE.test(reason) ? reason : null;
 }
 
 async function reapWorkers(db: TaskDatabase, tasks: any[], now: Date, opts: TickOptions): Promise<void> {
