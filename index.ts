@@ -5,7 +5,6 @@
  * /loop is purged: continuity uses OpenCode's native dynamic /goal judge.
  */
 import { appendFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Plugin } from "@opencode/plugin";
 import { readAllTasks } from "./src/cli/read.ts";
@@ -82,7 +81,7 @@ function trace(scope: string, message: string, extra?: unknown): void {
   if (process.env.OPENCODE_TASKS_DEBUG !== "1") return;
   try {
     const suffix = extra === undefined ? "" : ` ${JSON.stringify(extra)}`;
-    const logPath = process.env.OPENCODE_TASKS_LOG ?? join(tmpdir(), "opencode-task.log");
+    const logPath = process.env.OPENCODE_TASKS_LOG ?? join(process.env.TMPDIR || "/var/tmp", "opencode-task.log");
     appendFileSync(logPath, `${new Date().toISOString()} [${scope}] ${message}${suffix}\n`);
   } catch {}
 }
