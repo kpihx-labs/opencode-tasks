@@ -3,6 +3,7 @@
   "version": "2.0.0",
   "type": "module",
   "description": "Scheduled task runner for OpenCode 2 — 5-dimensional regime (T,G,B,F,J) with native /goal continuity and model fallback",
+  "license": "MIT",
   "exports": {
     ".": "./index.ts",
     "./cli": "./src/cli.ts"

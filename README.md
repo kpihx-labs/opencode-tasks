@@ -178,3 +178,8 @@ Works completely standalone outside any external framework:
 
 - Task definitions are markdown files in `options.tasksDir` (default: `~/.config/opencode/tasks/*.md`, override via `OPENCODE_TASKS_DIR` or `opencode.jsonc`). Unspecified `agent` defaults to `Agent`.
 - Runtime pause/resume state (`task_states`), execution attempts (`task_runs`), and persistent session mappings (`session_map`) live in `~/.config/opencode/tasks.db` (override via `OPENCODE_TASKS_DB`), so `pause`/`resume` never dirties tracked `.md` files. `resume --new` / `run --new` clear only that task's `session_map` rows so the next run starts fresh.
+
+## License provenance
+
+- Fork of `jdormit/opencode-tasks` (author: Jeremy Dormitzer). The upstream repository declares `"license": "MIT"` in its `package.json` but ships **no** LICENSE, COPYING or NOTICE file and no upstream copyright line.
+- This fork preserves the upstream MIT SPDX declaration verbatim in `package.json`. No LICENSE text or copyright notice is fabricated where upstream provided none, and no relicensing (for example to BUSL-1.1) is applied. Rights in upstream work remain with its author under the upstream MIT declaration; obtain the upstream copyright notice from the upstream author before redistributing a separate LICENSE file.
